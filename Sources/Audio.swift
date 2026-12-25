@@ -60,58 +60,6 @@ import AVFoundation
         }
     }
 
-    /// 圣诞老人登场专属欢快钟琴与雪橇铃铛和弦音效
-    func playSantaArrival() {
-        let sampleRate = 44100.0
-        let duration = 2.4
-        let frameCount = AVAudioFrameCount(sampleRate * duration)
-        guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
-              let samples = buffer.floatChannelData?[0] else { return }
-        buffer.frameLength = frameCount
-
-        // 欢快圣诞钟琴上行琶音 (C5-E5-G5-C6-E6) + 雪橇金铃轻响
-        let chimeNotes: [(start: Double, dur: Double, freq: Double)] = [
-            (0.00, 0.45, 523.25), (0.14, 0.45, 659.25), (0.28, 0.50, 783.99),
-            (0.42, 0.65, 1046.50), (0.62, 0.85, 1318.51),
-            (0.95, 0.35, 783.99), (1.12, 0.40, 1046.50), (1.30, 0.85, 1567.98),
-        ]
-        for i in 0..<Int(frameCount) {
-            let time = Double(i) / sampleRate
-            var v = 0.0
-            for n in chimeNotes {
-                let age = time - n.start
-                guard age >= 0, age < n.dur else { continue }
-                let att = min(1.0, age / 0.006)
-                let dec = exp(-5.2 * age / n.dur)
-                let p = 2 * Double.pi * n.freq * age
-                let bell = sin(p) + 0.36 * sin(p * 2.01) + 0.16 * sin(p * 3.96)
-                v += 0.10 * att * dec * bell
-            }
-            // 细碎清脆的雪橇银铃高频泛音
-            let jingleEnv = exp(-1.2 * time) * (0.5 + 0.5 * sin(2 * Double.pi * 7.5 * time))
-            let shimmer = sin(2 * Double.pi * 2637.0 * time) * 0.018 + sin(2 * Double.pi * 3136.0 * time) * 0.014
-            samples[i] = Float(max(-0.85, min(0.85, v + shimmer * jingleEnv)))
-        }
-
-        let audioEngine: AVAudioEngine
-        let audioPlayer: AVAudioPlayerNode
-        if let engine = engine, let player = player {
-            audioEngine = engine; audioPlayer = player
-        } else {
-            audioEngine = AVAudioEngine()
-            audioPlayer = AVAudioPlayerNode()
-            audioEngine.attach(audioPlayer)
-            audioEngine.connect(audioPlayer, to: audioEngine.mainMixerNode, format: format)
-            engine = audioEngine; player = audioPlayer
-        }
-        do {
-            if !audioEngine.isRunning { try audioEngine.start() }
-            audioPlayer.stop()
-            audioPlayer.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
-            audioPlayer.play()
-        } catch {}
-    }
 }
 
 // MARK: - 圣诞音乐播放器（内置 CC-BY 4.0 原声录制曲目 + 本地音乐导入）
@@ -130,6 +78,7 @@ import AVFoundation
     private(set) var currentIndex = 0
     private(set) var isPlaying = false
     var isShuffle = false
+    var isRepeatOne = false      // 单曲循环：一首播完再从头播同一首，而不是轮着下一首
     var volume: Float = 0.68 {
         didSet { filePlayer?.volume = volume }
     }
@@ -257,6 +206,7 @@ import AVFoundation
         }
         if let p = filePlayer, p.url == url, !p.isPlaying {
             p.volume = volume
+            p.currentTime = 0      // 单曲循环/重播时从头开始，不能停在结尾
             p.play()
             isPlaying = true
             onStateChange?()
@@ -280,7 +230,11 @@ import AVFoundation
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor [weak self] in
             guard let self = self, self.isPlaying else { return }
-            self.nextTrack()
+            if self.isRepeatOne {
+                self.playCurrent()      // 单曲循环：同一首从头再来
+            } else {
+                self.nextTrack()
+            }
         }
     }
 }

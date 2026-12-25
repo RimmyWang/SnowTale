@@ -138,6 +138,20 @@ let layers: [Layer] = [
     return SKTexture(image: img)
 }
 
+// MARK: - 复用纹理的柔光精灵
+
+/// 复用径向渐变纹理（bulbTex / softTex）的柔光精灵，用来替代 SKShapeNode.glowWidth。
+/// glowWidth 会触发 SKRenderer 的离屏模糊；运行时新建带 glowWidth 的节点还曾导致同帧灯泡光晕丢纹理（整颗渲染成纯色方块闪屏）。
+@MainActor func makeGlowSprite(texture: SKTexture, color: NSColor, size: CGSize, alpha: CGFloat = 1, additive: Bool = true) -> SKSpriteNode {
+    let sp = SKSpriteNode(texture: texture)
+    sp.size = size
+    sp.color = color
+    sp.colorBlendFactor = 1.0
+    sp.blendMode = additive ? .add : .alpha
+    sp.alpha = alpha
+    return sp
+}
+
 // MARK: - Snowball
 
 @MainActor final class Snowball {
@@ -158,6 +172,7 @@ let layers: [Layer] = [
     var markedForRemoval = false
     var decor: SKNode?           // snowman face / scarf / buttons drawn on this ball
     weak var shooter: SnowScene.SnowBuddy?
+    var isProjectile = false     // 炮弹雪球（含跨屏接力过来的），落地即碎、可命中目标
 
     init(body bodyTex: SKTexture, specks speckTex: SKTexture) {
         body = SKSpriteNode(texture: bodyTex)

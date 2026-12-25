@@ -1,5 +1,7 @@
 import Cocoa
 import SpriteKit
+import Metal
+import QuartzCore
 
 // MARK: - Transparent full-screen window + menu bar icon
 
@@ -24,18 +26,40 @@ final class SettingsPanel: NSPanel {
 final class AuroraScreensaverScene: SKScene {
     private var t: CGFloat = 0
     private var lastT: TimeInterval = 0
-    private var flakes: [(node: SKNode, vy: CGFloat, drift: CGFloat, phase: CGFloat, rotSpd: CGFloat)] = []
+    private(set) var frameCount = 0   // 仅诊断用：统计每块屏实际渲染了多少帧
+    // wind：每片自己的水平漂移速度（有正有负，长期均值为 0），否则整屏雪会被恒定风向一路推到一侧
+    private var flakes: [(node: SKNode, vy: CGFloat, drift: CGFloat, phase: CGFloat, rotSpd: CGFloat, wind: CGFloat)] = []
     private var bokehLights: [(node: SKSpriteNode, baseAlpha: CGFloat, speed: CGFloat, phase: CGFloat)] = []
     private var indoorMotes: [(node: SKSpriteNode, baseX: CGFloat, vy: CGFloat, phase: CGFloat)] = []
     private var fireGlow: SKSpriteNode?
     private var santaCooldown: CGFloat = 1.6
-    private var santaDirection: CGFloat = 1
+    private var santaDirection: CGFloat = 1   // 已弃用：雪橇固定从左往右飞（跨屏接力才连得起来）
     private var sleighNode: SKNode?
     private var sleighTrailAcc: CGFloat = 0
     private var softTex: SKTexture?
     private var crystalTex: SKTexture?
 
-    override func didMove(to view: SKView) {
+    override func didMove(to view: SKView) { prepare() }
+
+    /// 仅诊断用：雪花 x 分布直方图（按屏宽分 10 段），用来确认满屏铺开还是挤在一侧
+    var snowReport: String {
+        guard !flakes.isEmpty, size.width > 0 else { return "empty" }
+        var buckets = [Int](repeating: 0, count: 10)
+        var minX = CGFloat.greatestFiniteMagnitude, maxX = -CGFloat.greatestFiniteMagnitude
+        for f in flakes {
+            let x = f.node.position.x
+            minX = min(minX, x); maxX = max(maxX, x)
+            buckets[max(0, min(9, Int(x / size.width * 10)))] += 1
+        }
+        let sx = flakes.prefix(8).map { "\(Int($0.node.position.x))/\(Int($0.node.position.y))/\(String(format: "%.1f", $0.wind))" }.joined(separator: " ")
+        return "w=\(Int(size.width)) min=\(Int(minX)) max=\(Int(maxX)) h=\(buckets.map(String.init).joined(separator: ",")) s=[\(sx)]"
+    }
+
+    private var prepared = false
+    /// SKRenderer 不经过 SKView，所以场景搭建单独抽出来显式调用一次
+    func prepare() {
+        guard !prepared else { return }
+        prepared = true
         backgroundColor = NSColor(calibratedRed: 0.05, green: 0.04, blue: 0.03, alpha: 1)
         softTex = makeSoftRadialTexture()
         crystalTex = makeCrystalFlakeTexture()
@@ -167,41 +191,49 @@ final class AuroraScreensaverScene: SKScene {
             addChild(m)
             indoorMotes.append((m, bx, CGFloat.random(in: 6...15), CGFloat.random(in: 0...6.28)))
         }
-        // 柔和飘雪与六瓣晶花点缀
-        for i in 0..<64 {
+        // 柔和飘雪与六瓣晶花点缀（三层景深：近层大而虚、中景主雪、远层细碎）
+        for i in 0..<180 {
             let layer = i % 3
-            let sz: CGFloat = layer == 0 ? CGFloat.random(in: 2.5...4.5) : (layer == 1 ? CGFloat.random(in: 5.0...8.0) : CGFloat.random(in: 10...16))
+            let sz: CGFloat = layer == 0 ? CGFloat.random(in: 3.5...7.0) : (layer == 1 ? CGFloat.random(in: 9.0...16.0) : CGFloat.random(in: 22...42))
             let sp = SKSpriteNode(texture: st)
             sp.size = CGSize(width: sz, height: sz)
-            sp.alpha = layer == 0 ? CGFloat.random(in: 0.18...0.36) : (layer == 1 ? CGFloat.random(in: 0.28...0.52) : CGFloat.random(in: 0.10...0.20))
+            sp.alpha = layer == 0 ? CGFloat.random(in: 0.24...0.44) : (layer == 1 ? CGFloat.random(in: 0.36...0.62) : CGFloat.random(in: 0.20...0.36))
             sp.position = CGPoint(x: CGFloat.random(in: 0...size.width), y: CGFloat.random(in: 0...size.height))
             sp.zPosition = 15 + CGFloat(layer)
             addChild(sp)
-            flakes.append((sp, CGFloat.random(in: 16...44), CGFloat.random(in: 8...20), CGFloat.random(in: 0...6.28), 0))
+            flakes.append((sp, CGFloat.random(in: 20...50), CGFloat.random(in: 8...22), CGFloat.random(in: 0...6.28), 0, CGFloat.random(in: -6...6)))
         }
         if let ct = crystalTex {
-            for _ in 0..<14 {
-                let sz = CGFloat.random(in: 11...18)
+            for _ in 0..<36 {
+                let sz = CGFloat.random(in: 20...36)
                 let sp = SKSpriteNode(texture: ct)
                 sp.size = CGSize(width: sz, height: sz)
-                sp.alpha = CGFloat.random(in: 0.24...0.46)
+                sp.alpha = CGFloat.random(in: 0.30...0.58)
                 sp.position = CGPoint(x: CGFloat.random(in: 0...size.width), y: CGFloat.random(in: 0...size.height))
                 sp.zPosition = 18
                 addChild(sp)
-                flakes.append((sp, CGFloat.random(in: 20...34), CGFloat.random(in: 10...22), CGFloat.random(in: 0...6.28), CGFloat.random(in: -0.8...0.8)))
+                flakes.append((sp, CGFloat.random(in: 22...36), CGFloat.random(in: 10...22), CGFloat.random(in: 0...6.28), CGFloat.random(in: -0.9...0.9), CGFloat.random(in: -6...6)))
             }
         }
     }
 
-    private func spawnGoldenSantaSleigh() {
-        guard sleighNode == nil else { return }
-        let dir = santaDirection
-        santaDirection = -santaDirection
+    // MARK: 金色雪橇：最左屏起飞 → 飞出右缘交给右邻屏 → 飞出最右屏才结束
 
+    /// 仅最左屏自动生成，其余屏只等接力（否则每块屏各飞各的）
+    var allowsAutoSleigh = true
+    /// 飞出本屏右缘时回调：(高度比例, 速度 pt/s, 波动相位)
+    var onSleighExit: ((CGFloat, CGFloat, CGFloat) -> Void)?
+
+    private var sleighSpeed: CGFloat = 0
+    private var sleighBaseY: CGFloat = 0
+    private let sleighAmp: CGFloat = 24     // 所有屏必须一致，交接时高度/斜率才连续
+    private var sleighPhase: CGFloat = 0
+
+    private func makeGoldenSleighNode() -> SKNode {
         let root = SKNode()
         root.zPosition = 14
         root.setScale(0.70)
-        root.xScale = dir * 0.70
+        root.xScale = 0.70
 
         let goldStroke = NSColor(calibratedRed: 1.0, green: 0.92, blue: 0.64, alpha: 0.85)
         let goldFill = NSColor(calibratedRed: 0.18, green: 0.13, blue: 0.08, alpha: 0.68)
@@ -209,8 +241,14 @@ final class AuroraScreensaverScene: SKScene {
         let sleighP = CGMutablePath()
         sleighP.move(to: CGPoint(x: -50, y: -5)); sleighP.addLine(to: CGPoint(x: -6, y: -5))
         sleighP.addQuadCurve(to: CGPoint(x: 4, y: 2), control: CGPoint(x: 4, y: -5))
-        let runner = SKShapeNode(path: sleighP); runner.strokeColor = goldStroke; runner.lineWidth = 1.8; runner.glowWidth = 2.0
+        let runner = SKShapeNode(path: sleighP); runner.strokeColor = goldStroke; runner.lineWidth = 1.8
         root.addChild(runner)
+        // 滑板柔光：宽淡描边垫底（原 lineWidth 1.8 + glowWidth 2.0，不用 glowWidth）
+        let runnerHalo = SKShapeNode(path: sleighP)
+        runnerHalo.strokeColor = goldStroke.withAlphaComponent(0.20)
+        runnerHalo.lineWidth = 5.6
+        runnerHalo.zPosition = -0.1
+        root.addChild(runnerHalo)
 
         let bodyP = CGMutablePath()
         bodyP.move(to: CGPoint(x: -46, y: -1)); bodyP.addQuadCurve(to: CGPoint(x: -40, y: 15), control: CGPoint(x: -48, y: 10))
@@ -219,9 +257,17 @@ final class AuroraScreensaverScene: SKScene {
         let sb = SKShapeNode(path: bodyP); sb.fillColor = goldFill; sb.strokeColor = goldStroke; sb.lineWidth = 1.5
         root.addChild(sb)
 
-        let santaHd = SKShapeNode(circleOfRadius: 5.5); santaHd.position = CGPoint(x: -17, y: 18)
-        santaHd.fillColor = goldStroke; santaHd.strokeColor = .clear; santaHd.glowWidth = 2.0
+        let santaP = CGPoint(x: -17, y: 18)
+        let santaHd = SKShapeNode(circleOfRadius: 5.5); santaHd.position = santaP
+        santaHd.fillColor = goldStroke; santaHd.strokeColor = .clear
         root.addChild(santaHd)
+        // 头部柔光晕：复用 softTex 径向纹理精灵（原 glowWidth 2.0 → 总半径约 7.5）
+        if let st = softTex {
+            let halo = makeGlowSprite(texture: st, color: goldStroke,
+                                      size: CGSize(width: 22, height: 22), alpha: 0.5)
+            halo.position = santaP; halo.zPosition = -0.1
+            root.addChild(halo)
+        }
 
         let rein = CGMutablePath(); rein.move(to: CGPoint(x: -12, y: 13))
         for i in 0..<4 {
@@ -239,9 +285,18 @@ final class AuroraScreensaverScene: SKScene {
             let limbs = SKShapeNode(path: lp); limbs.strokeColor = goldStroke; limbs.lineWidth = 1.4; limbs.lineCap = .round
             deer.addChild(limbs)
             if i == 3 {
-                let nose = SKShapeNode(circleOfRadius: 2.5); nose.position = CGPoint(x: 15, y: 8)
-                nose.fillColor = NSColor(calibratedRed: 1.0, green: 0.24, blue: 0.24, alpha: 1); nose.strokeColor = .clear; nose.glowWidth = 5.0
+                let noseP = CGPoint(x: 15, y: 8)
+                let redNose = NSColor(calibratedRed: 1.0, green: 0.24, blue: 0.24, alpha: 1)
+                let nose = SKShapeNode(circleOfRadius: 2.5); nose.position = noseP
+                nose.fillColor = redNose; nose.strokeColor = .clear
                 deer.addChild(nose)
+                // 红鼻柔光晕：复用 softTex 径向纹理精灵（原 glowWidth 5.0 → 总半径约 7.5）
+                if let st = softTex {
+                    let halo = makeGlowSprite(texture: st, color: redNose,
+                                              size: CGSize(width: 15, height: 15), alpha: 0.7)
+                    halo.position = noseP; halo.zPosition = -0.1
+                    deer.addChild(halo)
+                }
             }
             deer.run(.repeatForever(.sequence([.moveBy(x: 0, y: 3, duration: 0.32), .moveBy(x: 0, y: -3, duration: 0.32)])))
             root.addChild(deer)
@@ -249,23 +304,34 @@ final class AuroraScreensaverScene: SKScene {
         let rLine = SKShapeNode(path: rein); rLine.strokeColor = NSColor(calibratedRed: 1, green: 0.90, blue: 0.56, alpha: 0.55); rLine.lineWidth = 1.0
         root.addChild(rLine)
 
-        let startX = dir > 0 ? -150 : size.width + 150
-        let endX   = dir > 0 ? size.width + 150 : -150
-        let baseY  = size.height * CGFloat.random(in: 0.58...0.68)
-        root.position = CGPoint(x: startX, y: baseY)
+        return root
+    }
+
+    /// 起飞（本屏左侧外 / 接力时从本屏左缘外一点点接上）
+    private func launchSleigh(startX: CGFloat, yFraction: CGFloat, speed: CGFloat, phase: CGFloat) {
+        guard sleighNode == nil else { return }
+        let root = makeGoldenSleighNode()
+        sleighSpeed = speed
+        sleighPhase = phase
+        // 用当前相位反推基准线：交接那一帧 y 与竖直速度都严格连续，不会跳一下
+        let offset = sin(phase) * sleighAmp
+        sleighBaseY = size.height * yFraction - offset
+        root.position = CGPoint(x: startX, y: sleighBaseY + offset)
         addChild(root)
         sleighNode = root
-
-        let flight = SKAction.customAction(withDuration: 11.0) { node, elapsed in
-            let p = elapsed / 11.0
-            let x = startX + (endX - startX) * p
-            let y = baseY + sin(p * .pi) * 44 + sin(p * .pi * 4) * 5
-            node.position = CGPoint(x: x, y: y)
+        sleighTrailAcc = 0
+        if CommandLine.arguments.contains("--diagnostics") {
+            print("SLEIGH_LAUNCH x=\(Int(startX)) yFrac=\(String(format: "%.3f", yFraction)) speed=\(Int(speed)) phase=\(String(format: "%.2f", phase))")
         }
-        root.run(.sequence([flight, .run { [weak self] in self?.sleighNode = nil }, .removeFromParent()]))
+    }
+
+    /// 隔壁屏飞过来的雪橇：从本屏左缘外接着飞，高度 / 速度 / 相位全部沿用
+    func receiveRelayedSleigh(yFraction: CGFloat, speed: CGFloat, phase: CGFloat) {
+        launchSleigh(startX: -4, yFraction: yFraction, speed: speed, phase: phase)
     }
 
     override func update(_ currentTime: TimeInterval) {
+        frameCount += 1
         if lastT == 0 { lastT = currentTime }
         let dt = CGFloat(min(currentTime - lastT, 1.0 / 20.0))
         lastT = currentTime
@@ -285,11 +351,23 @@ final class AuroraScreensaverScene: SKScene {
         for f in flakes {
             var pos = f.node.position
             pos.y -= f.vy * dt
-            pos.x += (sin(t * 0.75 + f.phase) * f.drift + 6) * dt
-            if pos.y < -22 { pos.y = size.height + 22; pos.x = CGFloat.random(in: 0...size.width) }
-            if pos.x > size.width + 22 { pos.x = -22 }
+            // 水平：每片自带的风速（均值为 0）+ 正弦轻摆，不会再整屏偏向某一侧
+            pos.x += (sin(t * 0.75 + f.phase) * f.drift * 0.55 + f.wind) * dt
+            if pos.y < -22 {
+                pos.y = size.height + 22
+                pos.x = CGFloat.random(in: 0...size.width)
+            }
+            // 左右两侧对称回绕，任何一侧都不会累积堆雪
+            if pos.x < -30 { pos.x = size.width + 30 }
+            else if pos.x > size.width + 30 { pos.x = -30 }
             f.node.position = pos
             if f.rotSpd != 0 { f.node.zRotation += f.rotSpd * dt }
+        }
+        if let sl = sleighNode {
+            // 匀速右飞 + 正弦起伏（相位连续，跨屏交接不跳）
+            sleighPhase += dt * 1.05
+            sl.position.x += sleighSpeed * dt
+            sl.position.y = sleighBaseY + sin(sleighPhase) * sleighAmp
         }
         if let sl = sleighNode, let st = softTex {
             sleighTrailAcc += dt
@@ -310,11 +388,31 @@ final class AuroraScreensaverScene: SKScene {
                     .removeFromParent()
                 ]))
             }
-        } else {
+        }
+        // 越过右缘：有右邻屏就交接接力，没有就飞远消失
+        if let sl = sleighNode {
+            if let exit = onSleighExit, sl.position.x >= size.width - 4 {
+                let yFrac = sl.position.y / max(1, size.height)
+                let spd = sleighSpeed
+                let ph = sleighPhase
+                sl.removeFromParent()
+                sleighNode = nil
+                if CommandLine.arguments.contains("--diagnostics") {
+                    print("SLEIGH_EXIT yFrac=\(String(format: "%.3f", yFrac)) speed=\(Int(spd)) -> relay")
+                }
+                exit(yFrac, spd, ph)            } else if sl.position.x > size.width + 220 {
+                sl.removeFromParent()
+                sleighNode = nil
+            }
+        }
+        if sleighNode == nil {
             santaCooldown -= dt
-            if santaCooldown <= 0 {
+            if santaCooldown <= 0, allowsAutoSleigh {
                 santaCooldown = CGFloat.random(in: 15.0...22.0)
-                spawnGoldenSantaSleigh()
+                launchSleigh(startX: -160,
+                             yFraction: CGFloat.random(in: 0.58...0.68),
+                             speed: max(150, size.width / 9.5),
+                             phase: 0)
             }
         }
     }
@@ -473,51 +571,167 @@ final class AuroraClockOverlayView: NSView {
     }
 }
 
+/// 屏保专用渲染视图：和桌面雪层一样走 CAMetalLayer + SKRenderer 手动渲染，
+/// 绕开 SKView 自带的跨屏 frame scheduler（90Hz 屏上请求 60fps 会被降到 15fps）。
+@MainActor final class AuroraRenderView: NSView {
+    private let metalLayer = CAMetalLayer()
+    private let renderer: SKRenderer
+    private let queue: MTLCommandQueue
+    private let inFlight = DispatchSemaphore(value: 2)
+    private var lastFrame = -Double.infinity
+    private(set) var scene: AuroraScreensaverScene?
+
+    override init(frame: NSRect) {
+        guard let device = MTLCreateSystemDefaultDevice(), let q = device.makeCommandQueue() else {
+            fatalError("Metal device unavailable")
+        }
+        queue = q
+        renderer = SKRenderer(device: device)
+        super.init(frame: frame)
+        renderer.ignoresSiblingOrder = true
+        metalLayer.device = device
+        metalLayer.pixelFormat = .bgra8Unorm
+        metalLayer.isOpaque = true
+        metalLayer.backgroundColor = NSColor.black.cgColor
+        metalLayer.framebufferOnly = true
+        metalLayer.maximumDrawableCount = 2
+        metalLayer.allowsNextDrawableTimeout = true
+        wantsLayer = true
+        layer = metalLayer
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+    override var isOpaque: Bool { true }
+
+    func presentScene(_ next: AuroraScreensaverScene) {
+        scene = next
+        renderer.scene = next
+        lastFrame = -Double.infinity
+    }
+
+    func render(at now: TimeInterval) {
+        guard scene != nil, window?.isVisible == true,
+              bounds.width > 0, bounds.height > 0,
+              now - lastFrame >= 0.9 / 60.0 else { return }
+        guard inFlight.wait(timeout: .now()) == .success else { return }
+        let scale = window?.backingScaleFactor ?? 1
+        metalLayer.contentsScale = scale
+        let pixels = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        if metalLayer.drawableSize != pixels { metalLayer.drawableSize = pixels }
+        // 不再逐帧改 scene.size：scene 尺寸由创建时固定，缩放交给 viewport
+        guard let drawable = metalLayer.nextDrawable(), let command = queue.makeCommandBuffer() else {
+            inFlight.signal(); return
+        }
+        lastFrame = now
+        renderer.update(atTime: now)
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = drawable.texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0.05, 0.04, 0.03, 1)
+        renderer.render(withViewport: CGRect(origin: .zero, size: pixels),
+                        commandBuffer: command, renderPassDescriptor: pass)
+        command.present(drawable)
+        let semaphore = inFlight
+        command.addCompletedHandler { _ in semaphore.signal() }
+        command.commit()
+    }
+}
+
 @MainActor final class AuroraScreensaverController {
-    private var panel: NSPanel?
-    private var clockOverlay: AuroraClockOverlayView?
+    private var panels: [NSPanel] = []
+    private var clockOverlays: [AuroraClockOverlayView] = []
     private var clockTimer: Timer?
+    private var renderTimer: Timer?
     private var eventMonitors: [Any] = []
     private var startMouse = CGPoint.zero
     private var openTime: TimeInterval = 0
     private var cursorHidden = false
-    var isActive: Bool { panel != nil }
+    var isActive: Bool { !panels.isEmpty }
+    /// 屏保结束时回调（用于恢复桌面雪层的显示与渲染）
+    var onStop: (() -> Void)?
+
+    /// 仅诊断用：每块屏累计渲染帧数，两次采样相减即实际帧率
+    var fpsReport: String {
+        panels.enumerated().compactMap { idx, p in
+            guard let v = p.contentView?.subviews.compactMap({ $0 as? AuroraRenderView }).first,
+                  let sc = v.scene else { return nil }
+            let scr = p.screen
+            return "\(idx):f=\(sc.frameCount) max=\(scr?.maximumFramesPerSecond ?? -1) scale=\(scr?.backingScaleFactor ?? -1) size=\(Int(p.frame.width))x\(Int(p.frame.height)) occl=\(p.occlusionState.rawValue) vis=\(p.isVisible)"
+        }.joined(separator: " | ")
+    }
+
+    /// 仅诊断用：各屏雪花 x 分布，确认是否满屏均匀
+    var snowReport: String {
+        panels.enumerated().compactMap { idx, p in
+            guard let v = p.contentView?.subviews.compactMap({ $0 as? AuroraRenderView }).first,
+                  let sc = v.scene else { return nil }
+            return "\(idx)[\(sc.snowReport)]"
+        }.joined(separator: " ")
+    }
 
     func start() {
-        guard panel == nil, let screen = NSScreen.screens.first else { return }
-        let p = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
-                        backing: .buffered, defer: false)
-        p.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 5)
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        p.isOpaque = true
-        p.backgroundColor = .black
-        p.alphaValue = 0
+        guard panels.isEmpty else { return }
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return }
+        // 每块屏各铺一层：主屏 + 扩展屏同时进入屏保
+        var chain: [(minX: CGFloat, scene: AuroraScreensaverScene)] = []
+        for screen in screens {
+            let p = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+            p.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 5)
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            p.isOpaque = true
+            p.backgroundColor = .black
+            p.alphaValue = 0
 
-        let container = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
-        let sk = SKView(frame: container.bounds)
-        sk.autoresizingMask = [.width, .height]
-        sk.preferredFramesPerSecond = 60
-        let sc = AuroraScreensaverScene(size: screen.frame.size)
-        sc.scaleMode = .resizeFill
-        sk.presentScene(sc)
-        container.addSubview(sk)
+            let container = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
+            // 用 SKRenderer 手动渲染（与桌面雪层同一套做法），不再依赖 SKView 的显示链路
+            let sk = AuroraRenderView(frame: container.bounds)
+            sk.autoresizingMask = [.width, .height]
+            let sc = AuroraScreensaverScene(size: screen.frame.size)
+            // 关键：不能用 .resizeFill。SKRenderer 手动渲染时它会让 scene.size 在 update 前被复位成 0，
+            // 导致雪花越界回绕全部按 0 计算（雪被甩到左右两条竖线上）。
+            // .aspectFill 保持 scene.size 恒定，由 viewport 负责缩放。
+            sc.scaleMode = .aspectFill
+            sc.prepare()
+            sk.presentScene(sc)
+            container.addSubview(sk)
 
-        let overlay = AuroraClockOverlayView(frame: container.bounds)
-        container.addSubview(overlay)
-        NSLayoutConstraint.activate([
-            overlay.topAnchor.constraint(equalTo: container.topAnchor),
-            overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            overlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-        ])
-        clockOverlay = overlay
+            let overlay = AuroraClockOverlayView(frame: container.bounds)
+            container.addSubview(overlay)
+            NSLayoutConstraint.activate([
+                overlay.topAnchor.constraint(equalTo: container.topAnchor),
+                overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+                overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                overlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            ])
+
+            p.contentView = container
+            p.setFrame(screen.frame, display: true)
+            p.orderFrontRegardless()
+            panels.append(p)
+            clockOverlays.append(overlay)
+            chain.append((screen.frame.minX, sc))
+        }
+
+        // 按全局 X 把各屏串成一条航線：只有最左屏自动起飞，飞出右缘逐屏接力
+        let ordered = chain.sorted { $0.minX < $1.minX }
+        for (idx, item) in ordered.enumerated() {
+            item.scene.allowsAutoSleigh = (idx == 0)
+            if idx + 1 < ordered.count {
+                let next = ordered[idx + 1].scene
+                item.scene.onSleighExit = { yFrac, speed, phase in
+                    next.receiveRelayedSleigh(yFraction: yFrac, speed: speed, phase: phase)
+                }
+            } else {
+                item.scene.onSleighExit = nil
+            }
+        }
+
         clockTimer?.invalidate()
         clockTimer = Timer.scheduledTimer(timeInterval: 1.0, target: self, selector: #selector(tickClock), userInfo: nil, repeats: true)
-
-        p.contentView = container
-        p.setFrame(screen.frame, display: true)
-        p.orderFrontRegardless()
-        panel = p
+        startRenderLoop()
+        clockOverlays.forEach { $0.refresh() }
         startMouse = NSEvent.mouseLocation
         openTime = CACurrentMediaTime()
         if !cursorHidden {
@@ -527,7 +741,7 @@ final class AuroraClockOverlayView: NSView {
 
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.45
-            p.animator().alphaValue = 1.0
+            for p in panels { p.animator().alphaValue = 1.0 }
         }
 
         let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDown, .rightMouseDown, .keyDown]
@@ -540,8 +754,26 @@ final class AuroraClockOverlayView: NSView {
         }) { eventMonitors.append(lm) }
     }
 
+    /// 一个定时器同时驱动所有屏的 SKView，保证多屏节拍一致（不依赖各屏 display link 的刷新率档位）
+    private func startRenderLoop() {
+        renderTimer?.invalidate()
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                let now = CACurrentMediaTime()
+                for p in self.panels {
+                    for v in p.contentView?.subviews.compactMap({ $0 as? AuroraRenderView }) ?? [] {
+                        v.render(at: now)
+                    }
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        renderTimer = timer
+    }
+
     @objc private func tickClock() {
-        clockOverlay?.refresh()
+        clockOverlays.forEach { $0.refresh() }
     }
 
     private func handleExitEvent(_ ev: NSEvent) {
@@ -560,18 +792,24 @@ final class AuroraClockOverlayView: NSView {
         }
         clockTimer?.invalidate()
         clockTimer = nil
-        clockOverlay = nil
+        renderTimer?.invalidate()
+        renderTimer = nil
+        clockOverlays.removeAll()
         for m in eventMonitors { NSEvent.removeMonitor(m) }
         eventMonitors.removeAll()
-        guard let p = panel else { return }
-        panel = nil
+        let closing = panels
+        guard !closing.isEmpty else { return }
+        panels.removeAll()
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.28
-            p.animator().alphaValue = 0
+            for p in closing { p.animator().alphaValue = 0 }
         }, completionHandler: {
             Task { @MainActor in
-                p.contentView?.subviews.compactMap { $0 as? SKView }.forEach { $0.isPaused = true }
-                p.orderOut(nil)
+                for p in closing {
+                    p.orderOut(nil)
+                    p.contentView = nil          // 释放场景与渲染器，避免退出后还挂着两个全屏 Metal 图层
+                }
+                self.onStop?()
             }
         })
     }

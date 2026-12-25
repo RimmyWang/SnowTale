@@ -40,17 +40,33 @@ struct DisplayGeometry: Equatable {
     }
 }
 
-/// One WindowServer snapshot per poll interval, shared by all scenes.
+/// 后台异步刷新窗口列表，主线程只读缓存。
+/// 之前是在主线程每帧同步调 CGWindowListCopyWindowInfo，一次就要 10ms+，把 60fps 直接拖垮成 30fps。
 @MainActor enum DesktopWindows {
-    private static var lastRead = -Double.infinity
+    private static var lastRequest = -Double.infinity
+    private static var refreshing = false
     private static var cached: [[String: Any]] = []
+    private static let queue = DispatchQueue(label: "com.snowtale.window-list", qos: .userInitiated)
+    /// 窗口列表刷新间隔：窗口拖动/切换后雪附着最多滞后 0.4 秒，视觉上无感
+    private static let refreshInterval: Double = 0.4
+
     static func snapshot() -> [[String: Any]] {
         let now = CACurrentMediaTime()
-        if now - lastRead >= Cfg.pollInterval * 0.8 {
-            cached = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-            lastRead = now
+        if !refreshing && now - lastRequest >= refreshInterval {
+            refreshing = true
+            lastRequest = now
+            queue.async {
+                let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+                Task { @MainActor in
+                    cached = info
+                    refreshing = false
+                }
+            }
         }
         return cached
     }
-    static func invalidate() { lastRead = -Double.infinity }
+    static func invalidate() {
+        lastRequest = -Double.infinity
+        cached = []
+    }
 }
