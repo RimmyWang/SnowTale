@@ -22,6 +22,7 @@ final class SnowScene: SKScene {
         var speed: CGFloat
         let endX: CGFloat
         var waveMass: CGFloat = 0
+        var handedOff = false   // 已交给左邻屏继续铲，本屏这辆滑出画面后静默退役
     }
 
     final class GarlandBulb {
@@ -31,12 +32,15 @@ final class SnowScene: SKScene {
         let baseColor: NSColor
         let phase: CGFloat
         var lastTouchT: CGFloat = -10
-        var touchBoost: CGFloat = 0
+        var touchBoost: CGFloat = 0      // 实际显示的增亮/放大系数（平滑包络，绝不单帧阶跃）
+        var touchTarget: CGFloat = 0     // 触摸目标值（命中时置 1，随后缓慢回落）
         init(pivot: SKNode, sprite: SKSpriteNode, core: SKShapeNode, baseColor: NSColor, phase: CGFloat) {
             self.pivot = pivot; self.sprite = sprite; self.core = core; self.baseColor = baseColor; self.phase = phase
         }
     }
     var lastGarlandMouse = CGPoint.zero
+    var hasGarlandMouse = false      // 首帧不把初始光标位置当成"移动"，避免开场误触发触摸彩灯
+    var garlandPhase: CGFloat = 0    // 彩灯呼吸相位累加值（频率变化时保持连续，不整串闪跳）
 
     var flakes: [Flake] = []
     var pool: [Flake] = []
@@ -53,6 +57,13 @@ final class SnowScene: SKScene {
     var activeGlints = 0
     let nightSky = SKSpriteNode()
     var bulbTex: SKTexture?
+    /// 复用径向光斑纹理（bulbTex 在 prepareScene 时创建；兜底懒建一次，保证非 nil）
+    var glowTex: SKTexture {
+        if let t = bulbTex { return t }
+        let t = makeBulbTexture()
+        bulbTex = t
+        return t
+    }
     var frameCount: UInt64 = 0
     var lastT: TimeInterval = 0
     var pollAcc: CGFloat = 0
@@ -64,6 +75,10 @@ final class SnowScene: SKScene {
     var windowGarlands: [Int: (node: SKNode, width: CGFloat, bulbs: [GarlandBulb])] = [:]
     weak var overlayView: NSView?
     var display: DisplayGeometry!
+    /// 渲染期间屏蔽 SKRenderer 回写 scene.size 触发的 didChangeSize（降倍率渲染的保险）
+    var suppressSizeChange = false
+    var sizeChanges: UInt64 = 0          // 真正重建过场景的次数（诊断用）
+    var blockedSizeChanges: UInt64 = 0   // 被屏蔽的 size 回写次数（诊断用）
     var allowsAudio = false
     var localMouse: CGPoint { display.localPoint(NSEvent.mouseLocation) }
     let dockTracker = DockTracker.shared
@@ -86,6 +101,8 @@ final class SnowScene: SKScene {
     var dragVel = CGVector.zero
     var speckTex: SKTexture?
     var cleanupActive = false
+    /// 本趟只清 Dock / 窗口积雪，不碰地面（地面由跨屏接力链统一负责）
+    var cleanupLocalOnly = false
     var cleanupCheckAcc: CGFloat = 0
     var cleanupGraceUntil: CGFloat = 0
     var sweepers: [ActiveSweeper] = []
@@ -93,6 +110,8 @@ final class SnowScene: SKScene {
     var groundInsideDockCrop: SKCropNode?
     var spaceGraceUntil: CGFloat = 0
     var lastSweepT: CGFloat = 0
+    var lastLocalSweepT: CGFloat = -999
+    var lastPlowLogT: CGFloat = -1
     var lastReindeerT: CGFloat = 0
     final class DroppedGift {
         let node: SKNode
@@ -116,6 +135,9 @@ final class SnowScene: SKScene {
     var santaDropAcc: CGFloat = 0
     var santaFlightCount = 0
     var santaDropActiveThisFlight = false
+    var reindeerHandoffFired = false          // 本次飞行是否已把接力棒交给右邻屏
+    var reindeerSantaThisFlight = false       // 本次是否带圣诞老人（接力时传给下一屏）
+    var reindeerYFrac: CGFloat = 0.84         // 本次飞行高度比例（跨屏按各自屏高换算）
     var droppedGifts: [DroppedGift] = []
     final class ChristmasTree {
         let node: SKNode
@@ -156,6 +178,16 @@ final class SnowScene: SKScene {
     var hasFullscreenApp = false
     var onFullscreenChange: ((Bool) -> Void)?
     var onDockStatusChange: (() -> Void)?
+    /// 跨屏接力：雪橇飞出本屏边缘时，把 withSanta/掉礼状态/飞行次数/高度比例交给邻居屏继续飞
+    var onReindeerExit: ((_ withSanta: Bool, _ dropActive: Bool, _ flightCount: Int, _ yFraction: CGFloat) -> Void)?
+    /// 仅最左主屏自动触发飞行；其余屏只接收接力，避免各屏各飞各的
+    var allowsAutoReindeer = true
+    /// 跨屏铲雪：铲尖开出本屏左缘时，把这辆车（含雪脊质量、车速）交给左邻屏接着铲
+    var onPlowExit: ((_ waveMass: CGFloat, _ speed: CGFloat) -> Bool)?
+    /// 需要铲雪时向上层申请统一发车（多屏时由最右屏出发，一路向左跨屏铲过去）
+    var requestPlow: (() -> Bool)?
+    /// 整条跨屏铲雪链是否正在跑（任一屏有地面大车在途）。局部小推车在此期间让路，避免主屏同时出现两辆车
+    var isPlowChainActive: (() -> Bool)?
     static let dockID = -2
 
     // 圣诞桌面卡通伙伴群（6 位原创角色：小萌狗、小企鹅、小麋鹿、姜饼人、北极熊、圣诞小精灵）
@@ -175,6 +207,9 @@ final class SnowScene: SKScene {
         var prefersDock: Bool
         var groundSide: CGFloat   // -1 偏左屏幕底部, +1 偏右屏幕底部
         weak var windowPile: Pile?
+        var crossingOut: CGFloat = 0   // -1 正在走出左边缘 / +1 正在走出右边缘 / 0 不跨屏
+        var enteringSide: CGFloat = 0  // -1 刚从左边走进来 / +1 刚从右边走进来（0=已完全进入）
+        var isVisitor = false          // 从隔壁屏走过来的伙伴（不参与数量同步的删除）
         var hasParachute = false
         var parachuteNode: SKNode?
         var wallSide: Int = 0     // -1 吸附在屏幕左边, +1 吸附在屏幕右边, 0 未吸附
@@ -225,6 +260,9 @@ final class SnowScene: SKScene {
     }
     var buddies: [SnowBuddy] = []
     var draggedBuddy: SnowBuddy?
+    weak var neighborLeft: SnowScene?      // 左边相邻屏（跨屏走动用）
+    weak var neighborRight: SnowScene?     // 右边相邻屏
+    var lastBuddyCrossT: CGFloat = -100    // 上次有伙伴跨屏的时间，控制频率
     var buddyDownPos = CGPoint.zero
     var buddyDragOffset = CGPoint.zero
     var buddyDragTarget = CGPoint.zero
@@ -267,6 +305,8 @@ final class SnowScene: SKScene {
 
     override func didChangeSize(_ oldSize: CGSize) {
         guard tex != nil else { return }
+        if suppressSizeChange { blockedSizeChanges += 1; return }
+        sizeChanges += 1
         dockRect = nil
         dockGlassRect = nil
         dockAcc = 1.0
@@ -470,7 +510,7 @@ final class SnowScene: SKScene {
             treeRoot.isHidden = true
             dragBall = nil
             activeBall = nil
-            for i in balls.indices.reversed() where balls[i].falling || balls[i].shooter != nil {
+            for i in balls.indices.reversed() where balls[i].falling || balls[i].isProjectile {
                 removeDecor(stackOf: balls[i])
                 balls[i].node.removeFromParent()
                 balls.remove(at: i)
@@ -544,6 +584,13 @@ final class SnowScene: SKScene {
             stepBuddies(dt)
         }
         stepMeteor(dt)
+        // 跨屏接力：锚点一越过本屏右缘就立刻交给右邻屏接飞，
+        // 不再等整段动画（含飞出边距）跑完，消除两块屏之间约 1 秒的空档。
+        if let r = reindeer, reindeerDir > 0, !reindeerHandoffFired, let exit = onReindeerExit,
+           r.position.x >= size.width {
+            reindeerHandoffFired = true
+            exit(reindeerSantaThisFlight, santaDropActiveThisFlight, santaFlightCount, reindeerYFrac)
+        }
         if !hasFullscreenApp {
             stepDockHoverShake()
         }
@@ -563,12 +610,31 @@ final class SnowScene: SKScene {
             cleanupCheckAcc += dt
             if cleanupCheckAcc >= 1.0 {
                 cleanupCheckAcc = 0
-                // Sweep when the ground fills up, or on a fixed timer since the last sweep
-                if Cfg.autoClear && (groundFullness() >= Cfg.cleanupThreshold || t - lastSweepT >= Cfg.sweepInterval) {
-                    startCleanup()
+                if CommandLine.arguments.contains("--diagnostics"), t - lastPlowLogT >= 5 {
+                    lastPlowLogT = t
+                    let g = ground
+                    let full = groundFullness()
+                    let mx = g?.h.max() ?? 0
+                    let mxCap = g?.caps.max() ?? 0
+                    let dirty = localSurfaceDirty()
+                    let dockFill = dockPile.map { pileFill($0) } ?? 0
+                    print(String(format: "PLOWCHK display=%d autoClear=%d full=%.2f maxH=%.1f maxCap=%.1f since=%.0f interval=%.0f n=%d active=%d local=%d dock=%d dockFill=%.2f sinceLocal=%.0f",
+                                 display?.id ?? 0, Cfg.autoClear ? 1 : 0, full, mx, mxCap,
+                                 t - lastSweepT, Cfg.sweepInterval, sweepers.count, cleanupActive ? 1 : 0,
+                                 dirty ? 1 : 0, dockPile != nil ? 1 : 0, dockFill, t - lastLocalSweepT))
                 }
-                if !cleanupActive, reindeer == nil, t - lastReindeerT >= Cfg.reindeerInterval {
-                    startReindeer()
+                // 不再单独发局部小推车：Dock / 窗口的雪随跨屏接力大车驶入本屏时一起清
+                if Cfg.autoClear && !cleanupActive
+                    && (groundFullness() >= Cfg.cleanupThreshold || t - lastSweepT >= Cfg.sweepInterval) {
+                    // 地面：多屏时统一由最右屏发车，一路向左跨屏铲过去；单屏/未接线时退回本地清扫
+                    if let request = requestPlow {
+                        if request() { lastSweepT = t }
+                    } else {
+                        startCleanup()
+                    }
+                }
+                if allowsAutoReindeer, !cleanupActive, reindeer == nil, t - lastReindeerT >= Cfg.reindeerInterval {
+                    startReindeer(fromLeft: true)
                 }
             }
         }
@@ -1086,6 +1152,31 @@ final class SnowScene: SKScene {
         }
     }
 
+    /// 隔壁屏飞来的炮弹雪球：在本屏边缘按相同速度/尺寸接上，水平位置严格连续（两屏物理相邻）
+    /// - offsetX: 球心越过交界的距离（px），对面屏据此把球放回边缘外沿，杜绝"闪一下"
+    /// - yFraction: 高度比例而非绝对 y —— 主屏 1112、扩展屏 960，直接搬 y 会跳
+    func receiveCrossScreenSnowball(offsetX: CGFloat, yFraction: CGFloat, vel: CGVector,
+                                    radius: CGFloat, enteringFromLeft: Bool) {
+        guard Cfg.snowballsEnabled, let bt = ballTex, let st = speckTex else { return }
+        let b = Snowball(body: bt, specks: st)
+        b.isProjectile = true
+        b.r = max(6, radius)
+        b.x = enteringFromLeft ? offsetX : size.width - offsetX
+        b.y = max(20, min(size.height - 20, yFraction * size.height))
+        b.layout()
+        b.drop(vel: vel, keepStack: false, burst: true)
+        world.addChild(b.node)
+        balls.append(b)
+        trimBalls()
+        if CommandLine.arguments.contains("--diagnostics") {
+            print(String(format: "BALL_CROSS display=%d from=%@ x=%.0f y=%.0f vx=%.0f vy=%.0f",
+                         display?.id ?? 0, enteringFromLeft ? "left" : "right",
+                         b.x, b.y, vel.dx, vel.dy))
+        }
+        // 穿过镜像边框的瞬间撒一点雪雾，像"确实飞过去了"
+        spawnBurstParticles(at: CGPoint(x: b.x, y: b.y), hearts: false)
+    }
+
     func shatterStack(_ baseBall: Snowball, on p: Pile) {
         let st = stack(from: base(of: baseBall))
         removeDecor(stackOf: baseBall)
@@ -1115,7 +1206,7 @@ final class SnowScene: SKScene {
             }
             var gone = false
             if b.falling {
-                if (b.burstOnLand || b.shooter != nil), b.decor != nil {
+                if (b.burstOnLand || b.isProjectile), b.decor != nil {
                     b.decor?.removeFromParent(); b.decor = nil
                 }
                 b.node.zPosition = 6.5
@@ -1129,7 +1220,7 @@ final class SnowScene: SKScene {
                 if b.vel.dy < 0, let p = landingSurface(x: b.x, from: prevBottom, to: b.y - b.r) {
                     let fallDist = b.dropStartY - (p.topY + b.r)
                     let shouldShatter: Bool = {
-                        if b.burstOnLand || b.shooter != nil { return true }
+                        if b.burstOnLand || b.isProjectile { return true }
                         if p === ground { return true }
                         if p === dockPile { return fallDist > 95 || abs(b.vel.dy) > 250 }
                         return false
@@ -1162,12 +1253,12 @@ final class SnowScene: SKScene {
                                        sourceID: -3, discardOnLanding: true)
                         }
                     }
-                } else if b.shooter != nil, Cfg.christmasTreesEnabled, let hitTree = treeAt(CGPoint(x: b.x, y: b.y)) {
+                } else if b.isProjectile, Cfg.christmasTreesEnabled, let hitTree = treeAt(CGPoint(x: b.x, y: b.y)) {
                     // 雪球砸中圣诞树：溅起雪雾并晃动圣诞树
                     triggerTreeTap(hitTree)
                     poof(b)
                     gone = true
-                } else if b.shooter != nil, let hitSnowman = balls.first(where: { $0 !== b && !$0.falling && $0.decor != nil && hypot(b.x - $0.x, b.y - $0.y) < $0.r + b.r + 4 }) {
+                } else if b.isProjectile, let hitSnowman = balls.first(where: { $0 !== b && !$0.falling && $0.decor != nil && hypot(b.x - $0.x, b.y - $0.y) < $0.r + b.r + 4 }) {
                     // 炮弹雪球砸中雪人：震散雪人并爆开雪雾
                     for part in stack(from: base(of: hitSnowman)) {
                         removeDecor(stackOf: part)
@@ -1175,12 +1266,31 @@ final class SnowScene: SKScene {
                     }
                     poof(b)
                     gone = true
-                } else if b.shooter != nil, let hitBuddy = buddies.first(where: { $0 !== b.shooter && !$0.falling && $0.wallSide == 0 && t - $0.lastShotT > 0.7 && abs(b.x - $0.x) < 22 && abs(b.y - ($0.y + 18)) < 26 }) {
+                } else if b.isProjectile, let hitBuddy = buddies.first(where: { $0 !== b.shooter && !$0.falling && $0.wallSide == 0 && t - $0.lastShotT > 0.7 && abs(b.x - $0.x) < 22 && abs(b.y - ($0.y + 18)) < 26 }) {
                     // 炮弹雪球打中其他卡通伙伴：惊跳冒星花！
                     hitBuddy.vy = 200
                     hitBuddy.falling = true
                     spawnBurstParticles(at: CGPoint(x: hitBuddy.x, y: hitBuddy.y + 30), hearts: false)
                     poof(b)
+                    gone = true
+                    if CommandLine.arguments.contains("--diagnostics") {
+                        print("BALL_HIT display=\(display?.id ?? 0) vx=\(Int(b.vel.dx))")
+                    }
+                    // 从隔壁屏飞来的雪球砸中：被砸的一方有机会架炮隔空还击
+                    if abs(b.vel.dx) > 40 {
+                        counterFire(afterHit: hitBuddy, incomingDir: b.vel.dx > 0 ? 1 : -1)
+                    }
+                } else if b.isProjectile, b.x > size.width, b.y > 14, b.y < size.height - 14, let nb = neighborRight {
+                    // 炮弹雪球飞出右缘：同一颗球交给右邻屏接着飞，位置与速度严格连续
+                    nb.receiveCrossScreenSnowball(offsetX: b.x - size.width,
+                                                  yFraction: b.y / max(1, size.height),
+                                                  vel: b.vel, radius: b.r, enteringFromLeft: true)
+                    gone = true
+                } else if b.isProjectile, b.x < 0, b.y > 14, b.y < size.height - 14, let nb = neighborLeft {
+                    // 炮弹雪球飞出左缘：交给左邻屏，从它的右缘接上
+                    nb.receiveCrossScreenSnowball(offsetX: -b.x,
+                                                  yFraction: b.y / max(1, size.height),
+                                                  vel: b.vel, radius: b.r, enteringFromLeft: false)
                     gone = true
                 } else if b.y < -b.r * 2 || b.x < -100 || b.x > size.width + 100 {
                     gone = true
@@ -1523,10 +1633,25 @@ final class SnowScene: SKScene {
     }
 
     func updateDock() {
+        if !Cfg.preciseDock {
+            applyDockFrame(estimatedDockFrame(), error: "", trusted: DockTracker.shared.isTrusted)
+            return
+        }
         dockTracker.fetchFrame { [weak self] f, err, trusted in
             guard let self = self else { return }
             self.applyDockFrame(f, error: err, trusted: trusted)
         }
+    }
+
+    /// 关闭"精确贴合 Dock"时的兜底区域：居中、宽度按 Dock 配置估算、高度取系统保留区（全局左上原点坐标）
+    func estimatedDockFrame() -> CGRect? {
+        let reserved = display.visibleFrame.minY - display.frame.minY
+        guard reserved > 10 else { return nil }   // 没有程序坞的副屏没有保留区，不估算
+        let h = reserved
+        let w = Self.estimateFullDockWidth(screenWidth: display.frame.width)
+        let gx = display.frame.minX + (display.frame.width - w) / 2
+        let gy = display.primaryTop - display.frame.minY - h
+        return CGRect(x: gx, y: gy, width: w, height: h)
     }
 
     func applyDockFrame(_ f: CGRect?, error: String, trusted: Bool) {

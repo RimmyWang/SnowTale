@@ -50,46 +50,64 @@ extension SnowScene {
         let freq = 1.2 + Cfg.garlandTwinkle * 7.8
         let amp = 0.22 + Cfg.garlandTwinkle * 0.65
         let musicBoost: CGFloat = HolidayPlayer.shared.isPlaying ? 1.45 : 1.0
+        // 相位用累加而不是 t*freq：播放/暂停音乐或拖动"闪烁频率"时频率变化只改变后续速度，
+        // 不会让所有灯泡的 sin 相位瞬间跳变（以前那样会让整条灯串同时"闪一下"）
+        garlandPhase += dt * freq * musicBoost
+        if garlandPhase > 4096 { garlandPhase = garlandPhase.truncatingRemainder(dividingBy: 2 * .pi) }
 
         let m = localMouse
         let mdx = m.x - lastGarlandMouse.x
-        let mMoved = hypot(mdx, m.y - lastGarlandMouse.y) > 1.5
+        let mMoved = hasGarlandMouse && hypot(mdx, m.y - lastGarlandMouse.y) > 3.0
         lastGarlandMouse = m
+        hasGarlandMouse = true
 
         func updateBulb(_ b: GarlandBulb) {
-            if b.touchBoost > 0 { b.touchBoost = max(0, b.touchBoost - dt * 1.65) }
-            if mMoved, t - b.lastTouchT > 0.35, let parent = b.pivot.parent {
+            if b.touchTarget > 0 { b.touchTarget = max(0, b.touchTarget - dt * 0.9) }
+            if mMoved, t - b.lastTouchT > 0.40, let parent = b.pivot.parent {
                 let wp = parent.convert(b.pivot.position, to: self)
-                if hypot(m.x - wp.x, m.y - (wp.y - 4.5)) < 20 {
+                // 命中范围收窄到灯珠周围 12pt（原来 20pt 会一路盖到菜单栏上，光标点左上角菜单就误触发）
+                if hypot(m.x - wp.x, m.y - (wp.y - 5.5)) < 12 {
                     b.lastTouchT = t
-                    b.touchBoost = 1.0
+                    b.touchTarget = 1.0       // 只抬高目标值，实际亮度由下方平滑包络逼近，绝不单帧阶跃
                     let swingDir: CGFloat = mdx >= 0 ? 1.0 : -1.0
                     b.pivot.removeAction(forKey: "touchSwing")
                     b.pivot.run(.sequence([
-                        .rotate(toAngle: swingDir * 0.44, duration: 0.08),
-                        .rotate(toAngle: -swingDir * 0.28, duration: 0.12),
-                        .rotate(toAngle: swingDir * 0.14, duration: 0.11),
-                        .rotate(toAngle: -swingDir * 0.05, duration: 0.10),
-                        .rotate(toAngle: 0, duration: 0.09),
+                        .rotate(toAngle: swingDir * 0.30, duration: 0.14),
+                        .rotate(toAngle: -swingDir * 0.18, duration: 0.16),
+                        .rotate(toAngle: swingDir * 0.09, duration: 0.13),
+                        .rotate(toAngle: -swingDir * 0.04, duration: 0.12),
+                        .rotate(toAngle: 0, duration: 0.12),
                     ]), withKey: "touchSwing")
                     // 从被触摸的彩灯处迸发 2 颗迷你光尘星星
-                    for _ in 0..<2 {
-                        let sp = SKShapeNode(circleOfRadius: CGFloat.random(in: 1.3...2.2))
-                        sp.fillColor = b.baseColor.blended(withFraction: 0.45, of: .white) ?? b.baseColor
-                        sp.strokeColor = .clear
-                        sp.glowWidth = 2.5
-                        sp.position = CGPoint(x: wp.x, y: wp.y - 5)
-                        sp.zPosition = 20
-                        world.addChild(sp)
-                        sp.run(.sequence([
-                            .group([.moveBy(x: CGFloat.random(in: -18...18), y: CGFloat.random(in: -22...(-6)), duration: 0.55),
-                                    .fadeOut(withDuration: 0.55), .scale(to: 0.2, duration: 0.55)]),
-                            .removeFromParent()
-                        ]))
+                    // 用复用径向光斑纹理的 SKSpriteNode，而不是每次新建带 glowWidth 的 SKShapeNode：
+                    // 后者要现场光栅化光晕贴图，SKRenderer 会偶发把光晕贴图丢一帧（整颗灯瞬间渲染成纯色方块，肉眼即"闪一下"）
+                    if let tex = bulbTex {
+                        let dustCol = b.baseColor.blended(withFraction: 0.45, of: .white) ?? b.baseColor
+                        for _ in 0..<2 {
+                            let sp = SKSpriteNode(texture: tex)
+                            let d = CGFloat.random(in: 6.5...9.5)
+                            sp.size = CGSize(width: d, height: d)
+                            sp.color = dustCol
+                            sp.colorBlendFactor = 1.0
+                            sp.blendMode = .add
+                            sp.alpha = 0.95
+                            sp.position = CGPoint(x: wp.x, y: wp.y - 5)
+                            sp.zPosition = 20
+                            world.addChild(sp)
+                            sp.run(.sequence([
+                                .group([.moveBy(x: CGFloat.random(in: -18...18), y: CGFloat.random(in: -22...(-6)), duration: 0.55),
+                                        .fadeOut(withDuration: 0.55), .scale(to: 0.25, duration: 0.55)]),
+                                .removeFromParent()
+                            ]))
+                        }
                     }
                 }
             }
-            let s = 0.5 + 0.5 * sin(t * freq * musicBoost + b.phase)
+            // 显示值按指数包络逼近目标：起亮约 0.13s、回落更柔，肉眼是"亮起来/暗下去"而不是"闪一下"
+            let ease: CGFloat = b.touchTarget > b.touchBoost ? 8.0 : 2.2
+            b.touchBoost += (b.touchTarget - b.touchBoost) * min(1, dt * ease)
+
+            let s = 0.5 + 0.5 * sin(garlandPhase + b.phase)
             let glowA = max(0.18, min(1.0, (1.0 - amp) + amp * s + b.touchBoost * 0.65))
             b.sprite.alpha = glowA
             b.sprite.setScale(0.85 + 0.28 * s + b.touchBoost * 0.55)
@@ -261,7 +279,7 @@ extension SnowScene {
     func stepMeteor(_ dt: CGFloat) {
         meteorAcc -= dt
         guard meteorAcc <= 0, !Cfg.saveBattery else { return }
-        meteorAcc = rnd(20, 36)
+        meteorAcc = rnd(26, 46)
 
         let leftToRight = Bool.random()
         let startX = leftToRight ? rnd(size.width * 0.06, size.width * 0.48) : rnd(size.width * 0.52, size.width * 0.94)
@@ -273,28 +291,33 @@ extension SnowScene {
         meteor.position = CGPoint(x: startX, y: startY)
         meteor.zPosition = 18
 
-        // 外层冰蓝极光拖尾 + 内层亮白流星核尾
-        let tail = CGMutablePath()
-        tail.move(to: .zero)
-        tail.addLine(to: CGPoint(x: -dx * 0.36, y: -dy * 0.36))
-        let tailGlow = SKShapeNode(path: tail)
-        tailGlow.strokeColor = NSColor(calibratedRed: 0.58, green: 0.88, blue: 1.0, alpha: 0.72)
-        tailGlow.lineWidth = 4.6
-        tailGlow.glowWidth = 5.0
-        tailGlow.lineCap = .round
-        meteor.addChild(tailGlow)
+        // 拖尾：全部复用径向光斑纹理的精灵（锚点在流星头一端，旋转到行进方向），不再运行时新建 SKShapeNode 描边。
+        // 旧版用 glowWidth 描边时，SKRenderer 的离屏光晕通道偶发把拖尾渲染成横贯屏幕的巨大楔形亮带（"长条闪烁"，仅 1 帧）；
+        // 第 3 步清掉 glowWidth 后改为纯精灵实现，彻底不走形状光栅化/离屏模糊这条路。
+        let tailLen = hypot(dx, dy) * 0.44
+        let angle = atan2(dy, dx)
 
-        let tailCore = SKShapeNode(path: tail)
-        tailCore.strokeColor = NSColor(calibratedRed: 1.0, green: 0.98, blue: 0.86, alpha: 0.92)
-        tailCore.lineWidth = 2.0
-        tailCore.lineCap = .round
+        // 外层冰蓝极光晕
+        let tailHalo = makeGlowSprite(texture: glowTex,
+                                      color: NSColor(calibratedRed: 0.58, green: 0.88, blue: 1.0, alpha: 1),
+                                      size: CGSize(width: tailLen, height: 18), alpha: 0.5)
+        tailHalo.anchorPoint = CGPoint(x: 1, y: 0.5)
+        tailHalo.zRotation = angle
+        meteor.addChild(tailHalo)
+
+        // 内层亮核
+        let tailCore = makeGlowSprite(texture: glowTex,
+                                      color: NSColor(calibratedRed: 1.0, green: 0.98, blue: 0.86, alpha: 1),
+                                      size: CGSize(width: tailLen * 0.88, height: 5.6), alpha: 0.92)
+        tailCore.anchorPoint = CGPoint(x: 1, y: 0.5)
+        tailCore.zRotation = angle
         tailCore.zPosition = 1
         meteor.addChild(tailCore)
 
-        let head = SKShapeNode(circleOfRadius: 4.2)
-        head.fillColor = NSColor(calibratedRed: 1.0, green: 0.96, blue: 0.72, alpha: 1)
-        head.strokeColor = .clear
-        head.glowWidth = 8.5
+        // 流星头：复用径向纹理的精灵（原 半径4.2 实心 + glowWidth 8.5 = 总半径约 12.7）
+        let head = makeGlowSprite(texture: glowTex,
+                                  color: NSColor(calibratedRed: 1.0, green: 0.96, blue: 0.72, alpha: 1),
+                                  size: CGSize(width: 25.5, height: 25.5))
         head.zPosition = 2
         meteor.addChild(head)
 
@@ -305,9 +328,10 @@ extension SnowScene {
             .wait(forDuration: 0.06),
             .run { [weak self, weak meteor] in
                 guard let self = self, let m = meteor else { return }
-                let sp = SKShapeNode(circleOfRadius: rnd(1.4, 2.8))
-                sp.fillColor = Bool.random() ? NSColor(calibratedRed: 1.0, green: 0.92, blue: 0.56, alpha: 0.95) : .white
-                sp.strokeColor = .clear; sp.glowWidth = 2.5
+                let r = rnd(1.4, 2.8)
+                let sp = makeGlowSprite(texture: self.glowTex,
+                                        color: Bool.random() ? NSColor(calibratedRed: 1.0, green: 0.92, blue: 0.56, alpha: 0.95) : .white,
+                                        size: CGSize(width: (r + 2.5) * 2, height: (r + 2.5) * 2))
                 sp.position = CGPoint(x: m.position.x + rnd(-4, 4), y: m.position.y + rnd(-4, 4))
                 sp.zPosition = 17
                 self.world.addChild(sp)
@@ -464,19 +488,26 @@ extension SnowScene {
         tr.lastTapTime = t
         if tr.tapCombo >= 3 {
             tr.tapCombo = 0
+            // 光环：主描边 + 宽淡描边模拟柔光（不用 glowWidth），放进容器一起缩放/淡出
+            let ringNode = SKNode()
+            ringNode.position = top
+            ringNode.zPosition = 20
+            let ringHalo = SKShapeNode(circleOfRadius: 16)
+            ringHalo.strokeColor = NSColor(calibratedRed: 0.36, green: 0.96, blue: 0.78, alpha: 0.20)
+            ringHalo.fillColor = .clear
+            ringHalo.lineWidth = 11.0
+            ringNode.addChild(ringHalo)
             let ring = SKShapeNode(circleOfRadius: 16)
-            ring.position = top
             ring.strokeColor = NSColor(calibratedRed: 0.36, green: 0.96, blue: 0.78, alpha: 0.88)
             ring.fillColor = .clear
             ring.lineWidth = 3.0
-            ring.glowWidth = 6.0
-            ring.zPosition = 20
-            addChild(ring)
-            ring.run(.sequence([.group([.scale(to: 5.5, duration: 0.85), .fadeOut(withDuration: 0.85)]), .removeFromParent()]))
+            ringNode.addChild(ring)
+            addChild(ringNode)
+            ringNode.run(.sequence([.group([.scale(to: 5.5, duration: 0.85), .fadeOut(withDuration: 0.85)]), .removeFromParent()]))
             for _ in 0..<18 {
                 spawnBurstParticles(at: CGPoint(x: top.x + rnd(-26, 26), y: top.y + rnd(-10, 26)), hearts: false)
             }
-            if allowsAudio && Cfg.jingle { Jingle.shared.playSantaArrival() }
+            if allowsAudio && Cfg.jingle { Jingle.shared.play() }
         }
     }
 
@@ -805,10 +836,56 @@ extension SnowScene {
         return n > 0 ? sum / CGFloat(n) : 0
     }
 
+    /// 某个积雪面的平均堆积程度（0...1，按有效列 h/cap 平均）
+    func pileFill(_ p: Pile) -> CGFloat {
+        var sum: CGFloat = 0
+        var n = 0
+        for c in 0..<p.count where !p.occ[c] && p.caps[c] > 1 {
+            sum += p.h[c] / p.caps[c]
+            n += 1
+        }
+        return n > 0 ? sum / CGFloat(n) : 0
+    }
+
+    /// 本屏 Dock / 窗口上是否有"值得出动小推车"的厚积雪（地面另算，不走这里）
+    /// 门槛与地面一致（85% 满），避免才落了薄薄一层就每 15 秒出一辆车刷屏
+    func localSurfaceDirty() -> Bool {
+        if let d = dockPile, pileFill(d) >= 0.85 { return true }
+        for (_, p) in piles where pileFill(p) >= 0.85 { return true }
+        return false
+    }
+
     func startCleanup(force: Bool = false) {
+        cleanupLocalOnly = false
+        beginCleanup(force: force, relayWave: nil, relaySpeed: nil)
+    }
+
+    /// 隔壁屏的铲雪车刚铲出它的左缘：本屏接过同一辆车、同一道雪脊，继续一路向左铲（跨屏一镜到底）
+    @discardableResult
+    func continuePlow(waveMass: CGFloat, speed: CGFloat) -> Bool {
+        if cleanupActive {
+            // 跨屏接力优先：本屏正在跑"只清 Dock/窗口"的局部小推车时，隔壁的大车已经
+            // 碾到交界处，必须立刻让道。否则 guard 会拒绝接力，两屏就退化成各铲各的。
+            guard cleanupLocalOnly else { return false }
+            for s in sweepers {
+                s.node.removeAllActions()
+                s.node.run(.fadeOut(withDuration: 0.15))
+                s.frostedNode?.removeAllActions()
+                s.frostedNode?.run(.fadeOut(withDuration: 0.15))
+            }
+            sweepers.removeAll()
+            cleanupActive = false
+        }
+        cleanupLocalOnly = false
+        beginCleanup(force: true, relayWave: waveMass, relaySpeed: speed)
+        print("PLOW_RELAY display=\(display?.id ?? 0) wave=\(Int(waveMass)) speed=\(Int(speed))")
+        return true
+    }
+
+    private func beginCleanup(force: Bool, relayWave: CGFloat?, relaySpeed: CGFloat?) {
         guard !cleanupActive else { return }
         cleanupActive = true
-        lastSweepT = t
+        if !cleanupLocalOnly { lastSweepT = t }
 
         func setupGroundDockOcclusion() -> SKEffectNode? {
             groundOutsideDockCrop?.removeFromParent()
@@ -868,12 +945,16 @@ extension SnowScene {
         let groundBlurLayer: SKEffectNode? = (ground != nil) ? setupGroundDockOcclusion() : nil
 
         func addSweeper(for surface: CleanupSurface, pile: Pile, scale: CGFloat, alwaysRun: Bool = false) {
-            if !alwaysRun && !pile.h.contains(where: { $0 > 0.4 }) { return }
+            var isRelay = false
+            if case .ground = surface { isRelay = relayWave != nil }
+            if !alwaysRun && !isRelay && !pile.h.contains(where: { $0 > 0.4 }) { return }
             let margin = 78 * scale
+            let frontOffset = 42 * scale
             let startX: CGFloat
             let endX: CGFloat
             if case .ground = surface {
-                startX = pile.minX + pile.width + margin
+                // 接力：车身从本屏右缘外一点点接上（铲尖正好压在交界处），保证与隔壁屏那一帧位置完全连续
+                startX = isRelay ? size.width + frontOffset : pile.minX + pile.width + margin
                 endX = pile.minX - margin
             } else {
                 // 窗口与 Dock：直接从右侧表面实处驶出、铲尖抵达左缘即刻倾泻掉头坠落，绝不在表面外悬空行驶
@@ -881,7 +962,10 @@ extension SnowScene {
                 endX = pile.minX + 4 * scale
             }
             let baseDuration = min(Cfg.sweepDuration, max(1.8, Cfg.sweepDuration * pile.width / max(1, size.width)))
-            let baseSpeed = (endX - startX) / baseDuration
+            let speedMul = max(0.45, Cfg.plowSpeedScale)
+            let nativeSpeed = (endX - startX) / baseDuration
+            let baseSpeed = relaySpeed.map { $0 / speedMul } ?? nativeSpeed
+            let initialSpeed = relaySpeed ?? (nativeSpeed * speedMul)
             let (s, wave) = makeSnowplow(style: Cfg.plowStyle)
             s.xScale = -scale
             s.yScale = scale
@@ -900,24 +984,32 @@ extension SnowScene {
                 frostedWave = fw
             } else {
                 s.zPosition = 500
-                s.alpha = 0
+                if isRelay {
+                    s.alpha = 1
+                } else {
+                    s.alpha = 0
+                    s.run(.fadeIn(withDuration: 0.16))
+                }
                 world.addChild(s)
-                s.run(.fadeIn(withDuration: 0.16))
-                spawnBurstParticles(at: CGPoint(x: startX, y: pile.topY + 14), hearts: false)
+                if !isRelay { spawnBurstParticles(at: CGPoint(x: startX, y: pile.topY + 14), hearts: false) }
             }
-            let frontOffset = 42 * scale
             sweepers.append(ActiveSweeper(node: s, pushWave: wave, frostedNode: frostedNode, frostedWave: frostedWave,
                                           surface: surface,
                                           prevFrontX: startX - frontOffset, frontOffset: frontOffset,
-                                          baseSpeed: baseSpeed, speed: baseSpeed * max(0.45, Cfg.plowSpeedScale), endX: endX))
+                                          baseSpeed: baseSpeed, speed: initialSpeed, endX: endX,
+                                          waveMass: min(32, relayWave ?? 0)))
         }
 
-        if let g = ground { addSweeper(for: .ground, pile: g, scale: 1, alwaysRun: force) }
+        if !cleanupLocalOnly, let g = ground { addSweeper(for: .ground, pile: g, scale: 1, alwaysRun: force) }
+        // 接力大车驶入本屏时，Dock 小推车同时出动（仅此时出现，平时不再单独出发）
         if let d = dockPile { addSweeper(for: .dock, pile: d, scale: 0.78, alwaysRun: force) }
         for (id, p) in piles { addSweeper(for: .window(id), pile: p, scale: 0.65) }
+        if CommandLine.arguments.contains("--diagnostics") {
+            print("PLOW_START display=\(display?.id ?? 0) force=\(force) n=\(sweepers.count) relay=\(relayWave == nil ? "no" : "yes") ground=\(ground != nil ? 1 : 0) dock=\(dockPile != nil ? 1 : 0)")
+        }
         if sweepers.isEmpty {
             finishCleanup()
-        } else {
+        } else if relayWave == nil && !cleanupLocalOnly {
             Stats.shared.addPlowTrip()
         }
     }
@@ -1032,12 +1124,17 @@ extension SnowScene {
 
     func finishCleanup() {
         cleanupActive = false
+        // 局部清扫（只清 Dock/窗口）收车时不能顺手把地面雪也抹掉
+        let keepGround = cleanupLocalOnly
+        cleanupLocalOnly = false
         cleanupGraceUntil = t + 1.2
         for p in piles.values { p.clear(); p.redraw() }
         dockPile?.clear()
         dockPile?.redraw()
-        ground?.clear()
-        ground?.redraw()
+        if !keepGround {
+            ground?.clear()
+            ground?.redraw()
+        }
         for sweeper in sweepers {
             sweeper.node.run(.sequence([.fadeOut(withDuration: 0.3), .removeFromParent()]))
             sweeper.frostedNode?.run(.sequence([.fadeOut(withDuration: 0.3), .removeFromParent()]))
@@ -1068,6 +1165,29 @@ extension SnowScene {
             let step = sweepers[i].speed * dt
             sweepers[i].node.position.x += step
             sweepers[i].frostedNode?.position = sweepers[i].node.position
+
+            // 已把车交给左邻屏：本屏这辆只剩"滑出画面"的收尾，完全出界后静默退役
+            if sweepers[i].handedOff {
+                if sweepers[i].node.position.x <= -150 {
+                    sweepers[i].node.removeFromParent()
+                    sweepers[i].frostedNode?.removeFromParent()
+                    finished.append(i)
+                }
+                continue
+            }
+
+            // 铲尖刚碾过本屏左缘：同一辆车、同一道雪脊立刻交给左邻屏从它的右缘接着铲（跨屏一镜到底）
+            if case .ground = sweepers[i].surface, let exitCb = onPlowExit,
+               sweepers[i].node.position.x - sweepers[i].frontOffset <= 0 {
+                if exitCb(max(0, sweepers[i].waveMass), sweepers[i].speed) {
+                    sweepers[i].handedOff = true
+                    sweepers[i].waveMass = 0
+                    sweepers[i].pushWave.path = nil
+                    sweepers[i].frostedWave?.path = nil
+                    continue
+                }
+            }
+
             let front = sweepers[i].node.position.x - sweepers[i].frontOffset
             let gathered = burstCleanupColumns(in: p, on: sweepers[i].surface,
                                                from: sweepers[i].prevFrontX, to: front, budget: &budget)
@@ -1265,9 +1385,11 @@ extension SnowScene {
         n.addChild(shape(SKShapeNode(rectOf: CGSize(width: 23, height: 3.5), cornerRadius: 1.7), bodyTrim, CGPoint(x: 11, y: 29.2), z: 3))
         n.addChild(shape(SKShapeNode(rectOf: CGSize(width: 12, height: 10), cornerRadius: 2), glassCol, CGPoint(x: 15, y: 22), z: 3))
 
-        // Roof beacon
-        let beaconGlow = shape(SKShapeNode(circleOfRadius: 6.5), beaconCol.withAlphaComponent(0.38), CGPoint(x: 12, y: 33.5), z: 4)
-        beaconGlow.glowWidth = 4.5
+        // Roof beacon：柔光晕改用复用径向纹理精灵（原 半径6.5 + glowWidth 4.5 = 总半径 11）
+        let beaconGlow = makeGlowSprite(texture: glowTex, color: beaconCol,
+                                        size: CGSize(width: 22, height: 22), alpha: 0.85)
+        beaconGlow.position = CGPoint(x: 12, y: 33.5)
+        beaconGlow.zPosition = 4
         n.addChild(beaconGlow)
         n.addChild(shape(SKShapeNode(rectOf: CGSize(width: 5.5, height: 4.2), cornerRadius: 1.5), beaconCol, CGPoint(x: 12, y: 32.5), z: 5))
         beaconGlow.run(.repeatForever(.sequence([.fadeAlpha(to: 0.95, duration: 0.26),
@@ -1469,9 +1591,18 @@ extension SnowScene {
 
     // MARK: Reindeer flyby
 
-    func startReindeer(forceWithSanta: Bool? = nil, userInitiated: Bool = false) {
-        let withSanta = forceWithSanta ?? Cfg.santaWithReindeer
-        if forceWithSanta != nil {
+    /// 跨屏飞行参数：从左侧边缘进入并向右飞（主屏发起 & 邻居接力共用）
+    /// - fromLeft: 是否从左边缘进入向右飞；nil=保持旧的随机方向（手动触发用）
+    /// - inheritedSanta/inheritedDrop/inheritedCount: 从上一屏继承的状态，保证整段旅程是一头带礼物的圣诞老人
+    /// - yFraction: 飞行高度（占屏高比例），跨屏时沿用让高度连贯
+    /// - playSound: 只有第一屏响铃，接力屏静音
+    func startReindeer(forceWithSanta: Bool? = nil, userInitiated: Bool = false,
+                       fromLeft: Bool? = nil, inheritedSanta: Bool? = nil,
+                       inheritedDrop: Bool? = nil, inheritedCount: Int? = nil,
+                       yFraction: CGFloat? = nil, playSound: Bool = true,
+                       isRelay: Bool = false) {
+        let withSanta = inheritedSanta ?? forceWithSanta ?? Cfg.santaWithReindeer
+        if forceWithSanta != nil || inheritedSanta != nil {
             reindeer?.removeAllActions()
             reindeer?.removeFromParent()
             reindeer = nil
@@ -1480,10 +1611,13 @@ extension SnowScene {
         }
         lastReindeerT = t
         let r = makeReindeer(withSanta: withSanta)
-        let leftToRight = Bool.random()
+        // 跨屏接力固定从左向右；手动触发仍用随机方向
+        let leftToRight = fromLeft ?? Bool.random()
         reindeerDir = leftToRight ? 1 : -1
         santaDropAcc = 0.22
-        if withSanta {
+        if let inherited = inheritedDrop {
+            santaDropActiveThisFlight = inherited
+        } else if withSanta {
             santaFlightCount += 1
             // 前五次登场掉礼概率较高，之后平滑递减并无限趋近于 50%
             let dropChance = 0.50 + 0.48 * pow(0.74, Double(santaFlightCount - 1))
@@ -1491,22 +1625,32 @@ extension SnowScene {
         } else {
             santaDropActiveThisFlight = false
         }
+        if let count = inheritedCount { santaFlightCount = count }
         let margin: CGFloat = withSanta ? 210 : 140
-        r.position = CGPoint(x: leftToRight ? -margin : size.width + margin,
-                             y: rnd(size.height * 0.78, size.height * 0.90))
+        // 高度用比例，跨屏时按各自屏高换算，视觉连贯
+        let yFrac = yFraction ?? rnd(0.78, 0.90)
+        reindeerHandoffFired = false
+        reindeerSantaThisFlight = withSanta
+        reindeerYFrac = yFrac
+        // 接力进场的这一屏从本屏左缘（x=0）起步，正好接住上一屏右缘的位置，不留空档
+        let startX: CGFloat = leftToRight ? (isRelay ? 0 : -margin) : size.width + margin
+        r.position = CGPoint(x: startX, y: size.height * yFrac)
         r.xScale = leftToRight ? 1 : -1
         r.zPosition = 600
         world.addChild(r)
         reindeer = r
-        if withSanta && (allowsAudio || userInitiated) {
-            Jingle.shared.playSantaArrival()
-        } else if Cfg.jingle && (allowsAudio || userInitiated) {
+        NotificationCenter.default.post(name: Notification.Name("SnowTaleReindeerRelay"),
+                                        object: "TAKEOFF on display \(display?.id ?? 0) leftToRight=\(leftToRight) santa=\(withSanta) inherited=\(inheritedSanta != nil)")
+        // 雪橇起飞不再播登场提示音（按要求移除），只保留「🔔 铃」开关控制的普通铃声
+        if playSound && Cfg.jingle && (allowsAudio || userInitiated) {
             Jingle.shared.play()
         }
 
+        // 接力改在 update 里按位置精确触发（见 SnowScene.update），这里只负责飞完整段动画
         let fly = SKAction.moveTo(x: leftToRight ? size.width + margin : -margin,
                                   duration: TimeInterval(Cfg.reindeerFlightDuration))
-        fly.timingMode = .easeInEaseOut
+        // 接力进场的那一屏用 easeOut 起步：保持上一屏飞出时的速度，衔接更顺
+        fly.timingMode = isRelay ? .easeOut : .easeInEaseOut
         let wobble = SKAction.repeat(.sequence([.moveBy(x: 0, y: 6, duration: 0.75),
                                                 .moveBy(x: 0, y: -6, duration: 0.75)]),
                                      count: max(1, Int(ceil(Cfg.reindeerFlightDuration / 1.5))))
@@ -1579,8 +1723,10 @@ extension SnowScene {
             }
 
             if lead {
-                let glow = shape(SKShapeNode(circleOfRadius: 8), red.withAlphaComponent(0.28), CGPoint(x: 63, y: 6), z: 2)
-                glow.glowWidth = 6
+                // 红鼻柔光晕：复用径向纹理精灵（原 半径8 + glowWidth 6 = 总半径 14）
+                let glow = makeGlowSprite(texture: glowTex, color: red,
+                                          size: CGSize(width: 28, height: 28), alpha: 0.6)
+                glow.position = CGPoint(x: 63, y: 6); glow.zPosition = 2
                 deer.addChild(glow)
                 deer.addChild(shape(SKShapeNode(circleOfRadius: 4.4), red, CGPoint(x: 63, y: 6), z: 3))
             } else {
@@ -1745,10 +1891,10 @@ extension SnowScene {
 
         // 3D 立体层次与柔光光晕（让雪橇、圣诞老人与四匹驯鹿呈现体积光影而非扁平贴图）
         if withSanta {
-            let aura = SKShapeNode(ellipseOf: CGSize(width: 240, height: 92))
-            aura.fillColor = NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.38, alpha: 0.14)
-            aura.strokeColor = .clear
-            aura.glowWidth = 18
+            // 椭圆柔光：复用径向纹理精灵拉伸成椭圆（原 240×92 椭圆 + glowWidth 18 → 外沿约 276×128）
+            let aura = makeGlowSprite(texture: glowTex,
+                                      color: NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.38, alpha: 1),
+                                      size: CGSize(width: 284, height: 128), alpha: 0.24)
             aura.position = CGPoint(x: -10, y: 8)
             aura.zPosition = -2
             rig.addChild(aura)
@@ -1773,12 +1919,12 @@ extension SnowScene {
                 .wait(forDuration: 0.09),
                 .run { [weak self, weak n] in
                     guard let self = self, let n = n else { return }
-                    let dot = SKShapeNode(circleOfRadius: rnd(1.4, 3.0))
-                    dot.fillColor = Bool.random()
-                        ? NSColor(calibratedRed: 1.0, green: 0.86, blue: 0.34, alpha: 0.92)
-                        : NSColor(calibratedRed: 0.82, green: 0.94, blue: 1.0, alpha: 0.88)
-                    dot.strokeColor = .clear
-                    dot.glowWidth = 2.5
+                    let r = rnd(1.4, 3.0)
+                    let dot = makeGlowSprite(texture: self.glowTex,
+                                             color: Bool.random()
+                                                ? NSColor(calibratedRed: 1.0, green: 0.86, blue: 0.34, alpha: 0.92)
+                                                : NSColor(calibratedRed: 0.82, green: 0.94, blue: 1.0, alpha: 0.88),
+                                             size: CGSize(width: (r + 2.5) * 2, height: (r + 2.5) * 2))
                     dot.position = CGPoint(x: n.position.x - n.xScale * rnd(68, 92),
                                            y: n.position.y + rnd(-22, 16))
                     dot.zPosition = 595

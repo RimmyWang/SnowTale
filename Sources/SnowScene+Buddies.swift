@@ -4,17 +4,22 @@ import SpriteKit
 extension SnowScene {
     // MARK: - 圣诞桌面卡通伙伴群（6 位原创角色：小萌狗 / 小企鹅 / 小麋鹿 / 姜饼人 / 北极熊 / 小精灵）
 
+    /// 彻底清掉本屏所有伙伴（含从隔壁屏走过来的访客），关掉宠物后不留"站桩"残留
+    func removeAllBuddies() {
+        for b in buddies {
+            b.ladderNode?.removeFromParent()
+            b.parachuteNode?.removeFromParent()
+            b.root.removeAllActions()
+            b.root.removeFromParent()
+        }
+        buddies.removeAll()
+        draggedBuddy = nil
+    }
+
     func setupBuddiesIfNeeded() {
         while Cfg.buddyCounts.count < BuddyKind.allCases.count { Cfg.buddyCounts.append(1) }
         if !Cfg.dockBuddyEnabled {
-            for b in buddies {
-                b.ladderNode?.removeFromParent()
-                b.parachuteNode?.removeFromParent()
-                b.root.removeAllActions()
-                b.root.removeFromParent()
-            }
-            buddies.removeAll()
-            draggedBuddy = nil
+            if !buddies.isEmpty { removeAllBuddies() }
             return
         }
         guard buddies.isEmpty else { return }
@@ -102,6 +107,8 @@ extension SnowScene {
             }
             if Cfg.buddyCounts.reduce(0, +) == 0 {
                 Cfg.dockBuddyEnabled = false
+                // 数量清零自动关闭时，本屏可能还留着跨屏访客，一并清掉
+                if !buddies.isEmpty { removeAllBuddies() }
             }
         }
     }
@@ -111,8 +118,9 @@ extension SnowScene {
         if !Cfg.dockBuddyEnabled { setupBuddiesIfNeeded(); return }
         for kind in BuddyKind.allCases {
             let desired = Cfg.buddyCounts[kind.rawValue]
-            while buddies.filter({ $0.kind == kind }).count > desired {
-                guard let idx = buddies.lastIndex(where: { $0.kind == kind }) else { break }
+            // 跨屏走过来的伙伴不参与这里的删除，否则会被当成"多余的"清掉
+            while buddies.filter({ $0.kind == kind && !$0.isVisitor }).count > desired {
+                guard let idx = buddies.lastIndex(where: { $0.kind == kind && !$0.isVisitor }) else { break }
                 let buddy = buddies.remove(at: idx)
                 if draggedBuddy === buddy { draggedBuddy = nil }
                 buddy.ladderNode?.removeFromParent()
@@ -482,8 +490,9 @@ extension SnowScene {
             let angle = (CGFloat(i) / 18.0) * .pi * 2 + rnd(-0.1, 0.1)
             let dist = rnd(42, 76)
             let col = palette[i % palette.count]
-            let spark = SKShapeNode(circleOfRadius: rnd(2.2, 3.8))
-            spark.fillColor = col; spark.strokeColor = .clear; spark.glowWidth = 2.0
+            let r = rnd(2.2, 3.8)
+            let spark = makeGlowSprite(texture: glowTex, color: col,
+                                       size: CGSize(width: (r + 2.0) * 2, height: (r + 2.0) * 2))
             spark.position = center; spark.zPosition = 14
             world.addChild(spark)
             let move = SKAction.moveBy(x: cos(angle) * dist, y: sin(angle) * dist + 10, duration: 0.65)
@@ -641,8 +650,38 @@ extension SnowScene {
     }
 
     /// 圣诞雪球大炮彩蛋：伙伴变出红金雪球大炮装填大雪球并轰向目标（圣诞树 / 雪人 / 其他伙伴），开炮后停留约 2 秒再消散
+    /// 被隔壁屏飞来的雪球砸中后爬起来「隔空还击」：朝球的来向架炮打回去，形成两屏对射
+    func counterFire(afterHit b: SnowBuddy, incomingDir: CGFloat) {
+        guard Cfg.snowballsEnabled, Double.random(in: 0...1) < 0.55 else { return }
+        // 球向右飞说明来自左邻屏，反击就该朝左打回去
+        let backDir: CGFloat = incomingDir > 0 ? -1 : 1
+        guard let nb: SnowScene = backDir > 0 ? neighborRight : neighborLeft else { return }
+        // 对面挑一只靠交界处的伙伴当活靶子
+        let cands = nb.buddies.filter { buddy in
+            buddy.wallSide == 0 && !buddy.falling && buddy.enteringSide == 0
+                && (backDir > 0 ? buddy.x < 460 : buddy.x > nb.size.width - 460)
+        }
+        guard let tgt = cands.randomElement() else { return }
+        if CommandLine.arguments.contains("--diagnostics") {
+            print("BALL_COUNTER display=\(display?.id ?? 0) dir=\(backDir) targetX=\(Int(tgt.x))")
+        }
+        // 换到本屏坐标系：两屏水平紧贴，横向直接相加；纵向按屏高比例换算
+        let tx = backDir > 0 ? size.width + tgt.x : tgt.x - nb.size.width
+        let ty = tgt.y * (size.height / max(1, nb.size.height))
+        b.dir = backDir
+        b.root.xScale = backDir
+        b.cannonCooldown = rnd(14, 22)
+        run(.sequence([.wait(forDuration: 1.0), .run { [weak self, weak b] in
+            guard let self = self, let b = b, self.buddies.contains(where: { $0 === b }) else { return }
+            self.fireSnowballCannon(by: b, toward: CGPoint(x: tx, y: ty))
+        }]))
+    }
+
     func fireSnowballCannon(by b: SnowBuddy, toward target: CGPoint) {
         guard Cfg.snowballsEnabled, let bt = ballTex, let st = speckTex else { return }
+        if CommandLine.arguments.contains("--diagnostics"), target.x > size.width || target.x < 0 {
+            print("BALL_AIM_CROSS display=\(display?.id ?? 0) targetX=\(Int(target.x)) fromX=\(Int(b.x))")
+        }
         let dir: CGFloat = target.x >= b.x ? 1 : -1
         b.dir = dir
         b.root.xScale = dir
@@ -680,11 +719,17 @@ extension SnowScene {
         muzzle.position = CGPoint(x: 19.5, y: 0)
         muzzle.fillColor = gold; muzzle.strokeColor = .clear
         barrel.addChild(muzzle)
-        // 炮尾小引信火花
-        let fuse = SKShapeNode(circleOfRadius: 2.2)
+        // 炮尾小引信火花：实心核 + 复用径向纹理的柔光晕（原 半径2.2 + glowWidth 4 = 总半径约 6.2）
+        let fuseCol = NSColor(calibratedRed: 1.0, green: 0.92, blue: 0.42, alpha: 1)
+        let fuse = SKNode()
         fuse.position = CGPoint(x: -3, y: 7)
-        fuse.fillColor = NSColor(calibratedRed: 1.0, green: 0.92, blue: 0.42, alpha: 1)
-        fuse.strokeColor = .clear; fuse.glowWidth = 4
+        let fuseCore = SKShapeNode(circleOfRadius: 2.2)
+        fuseCore.fillColor = fuseCol; fuseCore.strokeColor = .clear
+        fuse.addChild(fuseCore)
+        let fuseHalo = makeGlowSprite(texture: glowTex, color: fuseCol,
+                                      size: CGSize(width: 13, height: 13), alpha: 0.9)
+        fuseHalo.zPosition = -0.1
+        fuse.addChild(fuseHalo)
         barrel.addChild(fuse)
         cannon.addChild(barrel)
 
@@ -747,6 +792,7 @@ extension SnowScene {
 
                 let ball = Snowball(body: bt, specks: st)
                 ball.shooter = b
+                ball.isProjectile = true
                 ball.r = 10.5
                 ball.x = muzzlePt.x
                 ball.y = muzzlePt.y
@@ -858,11 +904,17 @@ extension SnowScene {
             let side: CGFloat = (k % 2 == 0) ? 1 : -1
             let lx = startPt.x + dx * f + nx * halfW * side
             let ly = startPt.y + dy * f + ny * halfW * side
+            // 实心灯珠 + 复用径向纹理的柔光晕（原 半径1.9 + glowWidth 2.0 = 总半径约 3.9）
+            let dotCol = (k % 2 == 0) ? gold : red
             let dot = SKShapeNode(circleOfRadius: 1.9)
             dot.position = CGPoint(x: lx, y: ly)
-            dot.fillColor = (k % 2 == 0) ? gold : red
-            dot.strokeColor = .clear; dot.glowWidth = 2.0; dot.zPosition = 0.8
+            dot.fillColor = dotCol
+            dot.strokeColor = .clear; dot.zPosition = 0.8
             root.addChild(dot)
+            let dotGlow = makeGlowSprite(texture: glowTex, color: dotCol,
+                                         size: CGSize(width: 7.8, height: 7.8), alpha: 0.8)
+            dotGlow.position = dot.position; dotGlow.zPosition = 0.7
+            root.addChild(dotGlow)
         }
 
         func addBow(at pt: CGPoint, scale: CGFloat) {
@@ -993,9 +1045,13 @@ extension SnowScene {
     }
 
     func stepBuddies(_ dt: CGFloat) {
-        guard Cfg.dockBuddyEnabled else { return }
+        guard Cfg.dockBuddyEnabled else {
+            if !buddies.isEmpty { removeAllBuddies() }
+            return
+        }
         setupBuddiesIfNeeded()
         let m = localMouse
+        var crossOut: [(SnowBuddy, CGFloat)] = []
 
         for b in buddies {
             if b.jellyWobbleT > 0 { b.jellyWobbleT = max(0, b.jellyWobbleT - dt) }
@@ -1193,7 +1249,15 @@ extension SnowScene {
             }
 
             b.y = surf.topY
-            b.x = max(surf.minX, min(surf.maxX, b.x))
+            // 刚从隔壁屏交接过来的伙伴：允许它从屏外自然走进画面，不要被台面边界一把拽回
+            if b.enteringSide != 0 {
+                let fullyInside = b.enteringSide < 0 ? b.x >= surf.minX : b.x <= surf.maxX
+                if fullyInside { b.enteringSide = 0 }
+            }
+            // 正在跨屏走出去时不再钳制，否则永远到不了隔壁屏（会卡在边缘）
+            if b.crossingOut == 0 && b.enteringSide == 0 {
+                b.x = max(surf.minX, min(surf.maxX, b.x))
+            }
 
             // 正在操控雪球大炮期间锁定姿态与朝向，防止反身对着自己
             if t < b.cannonActiveUntil {
@@ -1393,7 +1457,7 @@ extension SnowScene {
             if foundGiftToOpen { continue }
 
             // 2.5) 圣诞雪球大炮彩蛋：伙伴架起红金雪球炮装弹开炮，轰击圣诞树、雪人或其他伙伴！
-            if Cfg.snowballsEnabled, !rushingToGift, b.cannonCooldown <= 0, b.action == .stroll, Double.random(in: 0...1) < 0.025 {
+            if Cfg.snowballsEnabled, !rushingToGift, b.cannonCooldown <= 0, b.action == .stroll, Double.random(in: 0...1) < 0.035 {
                 var candTargets: [CGPoint] = []
                 for tr in trees where !tr.falling && !tr.removing && abs(tr.node.position.x - b.x) > 75 && abs(tr.node.position.x - b.x) < 560 {
                     candTargets.append(CGPoint(x: tr.node.position.x, y: tr.node.position.y + 34 * tr.currentScale))
@@ -1404,8 +1468,26 @@ extension SnowScene {
                 for other in buddies where other !== b && abs(other.x - b.x) > 75 && abs(other.x - b.x) < 560 {
                     candTargets.append(CGPoint(x: other.x, y: other.y + 18))
                 }
+                // 跨屏对射：自己贴着交界、对面也有伙伴贴着它的交界 → 直接隔屏轰过去
+                // 横向两屏紧贴可直接相加，纵向按屏高比例换算（主屏 1112 / 扩展屏 960）
+                if b.x > size.width - 520, let nb = neighborRight {
+                    for other in nb.buddies where other.wallSide == 0 && !other.falling && other.enteringSide == 0 && other.x < 520 {
+                        let pt = CGPoint(x: size.width + other.x,
+                                         y: other.y * (size.height / max(1, nb.size.height)) + 18)
+                        candTargets.append(pt)
+                        candTargets.append(pt)   // 双倍权重，让隔屏对打更容易发生
+                    }
+                }
+                if b.x < 520, let nb = neighborLeft {
+                    for other in nb.buddies where other.wallSide == 0 && !other.falling && other.enteringSide == 0 && other.x > nb.size.width - 520 {
+                        let pt = CGPoint(x: other.x - nb.size.width,
+                                         y: other.y * (size.height / max(1, nb.size.height)) + 18)
+                        candTargets.append(pt)
+                        candTargets.append(pt)
+                    }
+                }
                 if let targetPt = candTargets.randomElement() {
-                    b.cannonCooldown = rnd(16, 26)
+                    b.cannonCooldown = rnd(12, 19)
                     b.action = .idle
                     b.timer = 2.8
                     fireSnowballCannon(by: b, toward: targetPt)
@@ -1417,7 +1499,23 @@ extension SnowScene {
             case .stroll:
                 let moveSpeed = rushingToGift ? max(92, b.speed * 1.9) : b.speed
                 b.x += b.dir * moveSpeed * dt
-                if b.x <= surf.minX || b.x >= surf.maxX {
+                // 跨屏：走到本屏真正的左右边缘、且隔壁有屏时，不原地掉头，直接走出去交给隔壁屏
+                if b.crossingOut == 0, b.wallSide == 0, b.windowPile == nil, !rushingToGift, b.y < 26,
+                   b.enteringSide == 0,
+                   t - lastBuddyCrossT > 16,
+                   (b.x <= surf.minX && surf.minX <= 42 && neighborLeft != nil)
+                    || (b.x >= surf.maxX && surf.maxX >= size.width - 42 && neighborRight != nil) {
+                    b.crossingOut = b.x <= surf.minX ? -1 : 1
+                    b.dir = b.crossingOut
+                }
+                if b.crossingOut != 0 {
+                    // 中途掉头/被别的事件改了朝向，就放弃这次跨屏，别拖着"出门"状态乱走
+                    if b.dir != b.crossingOut { b.crossingOut = 0 }
+                    // 继续往屏幕外走，等完全出界后在循环末尾统一交接
+                    else if (b.crossingOut < 0 && b.x < -30) || (b.crossingOut > 0 && b.x > size.width + 30) {
+                        crossOut.append((b, b.crossingOut))
+                    }
+                } else if b.x <= surf.minX || b.x >= surf.maxX {
                     let hitLeft = b.x <= surf.minX
                     b.x = hitLeft ? surf.minX : surf.maxX
                     // 地面伙伴靠近屏幕最左/最右边缘时，偶尔自动趴上去扒住侧面攀爬！
@@ -1474,7 +1572,7 @@ extension SnowScene {
                                sourceID: SnowScene.dockID, discardOnLanding: true)
                 }
 
-                if b.timer <= 0 {
+                if b.timer <= 0 && b.crossingOut == 0 {
                     let roll = Double.random(in: 0...1)
                     if roll < 0.30 && Cfg.snowballsEnabled {
                         b.action = .throwBall
@@ -1548,5 +1646,51 @@ extension SnowScene {
             b.root.xScale = b.dir
             b.root.position = CGPoint(x: b.x, y: b.y)
         }
+
+        for (b, d) in crossOut { handOffBuddy(b, exitingRight: d > 0) }
+    }
+
+    /// 把一位走出本屏边缘的伙伴交接给隔壁屏，让它从对面屏幕边缘接着走
+    func handOffBuddy(_ b: SnowBuddy, exitingRight: Bool) {
+        guard let target = exitingRight ? neighborRight : neighborLeft else { return }
+        guard target.buddies.count < 9 else { return }   // 对面太挤就不放行
+        b.crossingOut = 0
+        b.ladderNode?.removeFromParent()
+        b.parachuteNode?.removeFromParent()
+        b.root.removeAllActions()
+        b.root.removeFromParent()
+        buddies.removeAll { $0 === b }
+        if draggedBuddy === b { draggedBuddy = nil }
+        lastBuddyCrossT = t
+        // 从本屏右缘走出去 = 进入右邻屏的「左缘」；从本屏左缘走出去 = 进入左邻屏的「右缘」。
+        // 之前这里取反了，导致主屏（最左屏）的伙伴会凭空从自己左边缘长出来。
+        target.receiveBuddy(kind: b.kind, enteringFromLeft: exitingRight)
+        print("BUDDY_CROSS \(b.kind) exitingRight=\(exitingRight) -> display \(target.display?.id ?? 0)")
+    }
+
+    /// 接收隔壁屏走过来的伙伴：在本屏对应边缘出现，继续沿原来的方向走
+    func receiveBuddy(kind: BuddyKind, enteringFromLeft: Bool) {
+        guard Cfg.dockBuddyEnabled else { return }
+        let b = spawnSingleBuddy(kind: kind, nth: 0, animatePop: false)
+        b.isVisitor = true
+        b.crossingOut = 0
+        b.prefersDock = false
+        b.windowPile = nil
+        b.falling = false
+        b.wallSide = 0
+        b.groundSide = enteringFromLeft ? -1 : 1
+        b.y = ground?.topY ?? 0
+        b.enteringSide = enteringFromLeft ? -1 : 1
+        b.x = enteringFromLeft ? -30 : size.width + 30
+        b.dir = enteringFromLeft ? 1 : -1
+        b.action = .stroll
+        b.timer = rnd(2.5, 5.0)
+        b.root.xScale = b.dir
+        b.root.position = CGPoint(x: b.x, y: b.y)
+        lastBuddyCrossT = t
+        if CommandLine.arguments.contains("--diagnostics") {
+            print("BUDDY_ENTER \(kind.rawValue) display=\(display?.id ?? 0) enteringFromLeft=\(enteringFromLeft) x=\(Int(b.x)) dir=\(b.dir > 0 ? ">" : "<")")
+        }
+        spawnBurstParticles(at: CGPoint(x: enteringFromLeft ? 12 : size.width - 12, y: b.y + 18), hearts: false)
     }
 }

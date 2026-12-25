@@ -14,6 +14,13 @@ import SpriteKit
         func dispose() {
             scene.onFullscreenChange = nil
             scene.onDockStatusChange = nil
+            scene.onPlowExit = nil
+            scene.onReindeerExit = nil
+            scene.requestPlow = nil
+            scene.isPlowChainActive = nil
+            scene.neighborLeft = nil
+            scene.neighborRight = nil
+            view.stopDriver()
             view.isPaused = true
             scene.removeAllActions()
             scene.enumerateChildNodes(withName: "//*") { node, _ in node.removeAllActions() }
@@ -25,6 +32,7 @@ import SpriteKit
         }
     }
     var overlays: [CGDirectDisplayID: DisplayOverlay] = [:]
+    var nodeStatsPrinted = false
     // One-off actions target the display containing the settings panel / pointer.
     // Dock permission/status controls prefer the actual Dock's scene.
     var scene: SnowScene! {
@@ -40,6 +48,7 @@ import SpriteKit
         return overlays.values.first(where: { $0.geometry.frame.contains(point) })?.scene ?? scene
     }
     var renderingSuspended = false
+    var lastCfgSig = ""
     var statusItem: NSStatusItem!
     var statusIconView: RotatingSnowflakeView?
     var settingsPanel: SettingsPanel?
@@ -75,6 +84,7 @@ import SpriteKit
     private var trackRowViews: [PillButton] = []
     private var playPausePill: PillButton?
     private var shufflePill: PillButton?
+    private var repeatPill: PillButton?
     private var volumeSlider: FestiveSliderView?
 
     private var snowfallSlider: FestiveSliderView?
@@ -109,12 +119,16 @@ import SpriteKit
     private var sweepIntervalPills: [PillButton] = []
     private let sweepOptions: [Int] = [1, 3, 5, 10]
     private var fullscreenSwitch: ToggleSwitchView?
+    private var captureSwitch: ToggleSwitchView?
 
     private var axPill: PillButton?
     private var tipLabel: NSTextField?
     private var batteryPill: PillButton?
     private var loginPill: PillButton?
     private var saverIdlePill: PillButton?
+    private var hotCornerPill: PillButton?
+    private var hotCornerTimer: Timer?
+    private var cornerDwellSince: TimeInterval = 0
 
     nonisolated var loginPlistURL: URL {
         let dir = FileManager.default.homeDirectoryForCurrentUser
@@ -131,15 +145,14 @@ import SpriteKit
         let plist = loginPlistURL
         if on {
             try? fm.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
-            var exe = Bundle.main.executablePath ?? ""
-            if exe.hasPrefix("/Volumes/") {
+            // 与开机自启用的 LaunchAgent 保持一致：open -a 启动完整 .app，而不是裸可执行文件
+            var appPath = Bundle.main.bundleURL.path
+            if appPath.hasPrefix("/Volumes/") {
                 let appName = Bundle.main.bundleURL.lastPathComponent
-                let executableName = URL(fileURLWithPath: exe).lastPathComponent
-                let relativePath = "Applications/\(appName)/Contents/MacOS/\(executableName)"
-                let sysAppExe = "/" + relativePath
-                let userAppExe = fm.homeDirectoryForCurrentUser.appendingPathComponent(relativePath).path
-                if fm.isExecutableFile(atPath: sysAppExe) { exe = sysAppExe }
-                else if fm.isExecutableFile(atPath: userAppExe) { exe = userAppExe }
+                let sysApp = "/Applications/\(appName)"
+                let userApp = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications/\(appName)").path
+                if fm.fileExists(atPath: sysApp) { appPath = sysApp }
+                else if fm.fileExists(atPath: userApp) { appPath = userApp }
             }
             let xml = """
             <?xml version="1.0" encoding="UTF-8"?>
@@ -150,7 +163,9 @@ import SpriteKit
             	<string>\(AppDelegate.loginLabel)</string>
             	<key>ProgramArguments</key>
             	<array>
-            		<string>\(xmlEscaped(exe))</string>
+            		<string>/usr/bin/open</string>
+            		<string>-a</string>
+            		<string>\(xmlEscaped(appPath))</string>
             	</array>
             	<key>RunAtLoad</key>
             	<true/>
@@ -162,7 +177,10 @@ import SpriteKit
             </plist>
             """
             try? xml.write(to: plist, atomically: true, encoding: .utf8)
-            launchctl(["enable", "gui/\(getuid())/\(AppDelegate.loginLabel)"])
+            let service = "gui/\(getuid())/\(AppDelegate.loginLabel)"
+            launchctl(["enable", service])
+            // 已加载的服务直接 bootstrap 会失败，先踢出再重新装载，保证改动立即生效
+            launchctl(["bootout", service])
             launchctl(["bootstrap", "gui/\(getuid())", plist.path])
         } else {
             launchctl(["disable", "gui/\(getuid())/\(AppDelegate.loginLabel)"])
@@ -185,9 +203,32 @@ import SpriteKit
         do { try p.run(); p.waitUntilExit() } catch {}
     }
 
+    /// 每屏用 CADisplayLink（系统 vsync）驱动，按各自目标帧率节流。
+    /// 旧的 Timer(1/60) 在非活跃 app 上会被系统 timer coalescing 合并到 ~30Hz（之前"桌面卡、帧率低"的根因）。
+    func syncFrameTimers() {
+        for overlay in overlays.values {
+            overlay.view.preferredFramesPerSecond = targetFrameRate(for: overlay.geometry.id)
+            if overlay.view.isPaused { overlay.view.stopDriver() }
+            else { overlay.view.startDisplayLinkIfNeeded() }
+        }
+    }
+
     private func targetFrameRate(for id: CGDirectDisplayID) -> Int {
         let screen = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }
-        return Cfg.saveBattery ? 30 : min(60, screen?.maximumFramesPerSecond ?? 60)
+        let maxF = screen?.maximumFramesPerSecond ?? 60
+        // 副屏固定 30fps 省资源（2026-12-25 威哥定）：雪和动物慢一半帧率肉眼难辨，
+        // GPU 渲染与 WindowServer 全屏透明层合成压力直接减半。主屏保持 60fps。
+        let isMain = id == CGMainDisplayID()
+        let cap = (Cfg.saveBattery || !isMain) ? 30 : 60
+        // 关键：目标帧率必须是面板刷新率的整数分之一。
+        // 90Hz 屏上跑 60fps 会出现「1 刷新 / 2 刷新」交替（3:2 抖动），看着就像掉帧；
+        // 取 45fps 后每帧正好 2 个刷新，和 60Hz 屏上的 60fps 一样均匀。
+        var v = min(cap, max(1, maxF))
+        while v > 1 {
+            if maxF % v == 0 { return v }
+            v -= 1
+        }
+        return max(1, min(cap, maxF))
     }
 
     private func makeOverlay(_ geometry: DisplayGeometry) -> DisplayOverlay {
@@ -200,15 +241,21 @@ import SpriteKit
         window.backgroundColor = .clear
         window.hasShadow = false
         window.ignoresMouseEvents = true
-        window.sharingType = .none
-        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
+        // 默认不参与截屏/录屏；设置面板里打开「允许截屏/录屏」或加 --capturable 启动则允许
+        window.sharingType = Cfg.effectiveCapturable ? .readOnly : .none
+        // 桌面专用模式：雪层降到桌面图标层，普通 app 窗口会自然遮住雪花，不再碍眼
+        window.level = Cfg.desktopOnlySnow
+            ? NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+            : NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         let view = SnowRenderView(frame: NSRect(origin: .zero, size: geometry.frame.size))
         view.autoresizingMask = [.width, .height]
         view.preferredFramesPerSecond = targetFrameRate(for: geometry.id)
+        // 每屏渲染倍率：主屏原生 2x → 1.5；副屏再降到 1.25（副屏 1536×960@2x：2304×1440 → 1920×1200，像素再省 31%，仍高于 1x）
+        view.maxRenderScale = geometry.id == CGMainDisplayID() ? 1.5 : 1.25
         let scene = SnowScene(size: geometry.frame.size)
         scene.display = geometry
-        scene.scaleMode = .resizeFill
+        scene.scaleMode = .aspectFill   // 不能用 .resizeFill：SKRenderer 手动渲染时会按 drawable/2 回写 scene.size；.aspectFill 则按 scene.size→viewport 正确缩放
         let overlay = DisplayOverlay(geometry, window: window, view: view, scene: scene)
         scene.onFullscreenChange = { [weak self, weak overlay] isFS in
             guard let overlay = overlay else { return }
@@ -248,8 +295,76 @@ import SpriteKit
                 applyVisibility(overlay)
             }
         }
+        configureReindeerRelay()
+        configurePlowRelay()
+        syncFrameTimers()
         updateAudioOwner()
         refreshStatusTitle()
+    }
+
+    /// 铲雪车跨屏接力：一次清扫由最右屏发车，铲过交界处后交给左邻屏接着铲，一路铲到最左屏才收工。
+    private func configurePlowRelay() {
+        let ordered = overlays.values.sorted { $0.geometry.frame.minX < $1.geometry.frame.minX }
+        // 只要任一屏有跨屏地面大车在途，所有屏的局部小推车都让路，避免主屏同时出现两辆车
+        let chainActive: () -> Bool = { [weak self] in
+            guard let self = self else { return false }
+            return self.overlays.values.contains { $0.scene.cleanupActive && !$0.scene.cleanupLocalOnly }
+        }
+        for (idx, overlay) in ordered.enumerated() {
+            let scene = overlay.scene
+            scene.requestPlow = { [weak self] in self?.startPlowChain(force: false) ?? false }
+            scene.isPlowChainActive = chainActive
+            if idx > 0 {
+                let leftScene = ordered[idx - 1].scene
+                scene.onPlowExit = { [weak leftScene] waveMass, speed in
+                    guard let leftScene = leftScene else { return false }
+                    return leftScene.continuePlow(waveMass: waveMass, speed: speed)
+                }
+            } else {
+                // 最左屏：铲出左缘就整趟结束，不再往下传
+                scene.onPlowExit = nil
+            }
+        }
+    }
+
+    /// 从最右屏统一发车（手动"立即铲雪"与自动清扫都走这里）
+    @discardableResult
+    private func startPlowChain(force: Bool) -> Bool {
+        let ordered = overlays.values.filter { !$0.scene.isPaused }.sorted { $0.geometry.frame.minX < $1.geometry.frame.minX }
+        guard let head = ordered.last, !head.scene.cleanupActive else { return false }
+        head.scene.startCleanup(force: force)
+        return true
+    }
+
+    /// 把所有屏按全局 X 坐标串成一条链：只有最左屏自动起飞，雪橇飞出右缘后逐屏接力，飞出最右屏才结束。
+    private func configureReindeerRelay() {
+        let ordered = overlays.values.sorted { $0.geometry.frame.minX < $1.geometry.frame.minX }
+        guard let leftmostID = ordered.first?.geometry.id else { return }
+        for (idx, overlay) in ordered.enumerated() {
+            let scene = overlay.scene
+            // 仅最左屏自动触发；其余屏只接收接力，杜绝"各飞各的"
+            scene.allowsAutoReindeer = (overlay.geometry.id == leftmostID)
+            // 伙伴团跨屏走动：按左右邻接关系挂钩
+            scene.neighborLeft = idx > 0 ? ordered[idx - 1].scene : nil
+            scene.neighborRight = idx + 1 < ordered.count ? ordered[idx + 1].scene : nil
+            if idx + 1 < ordered.count {
+                let rightScene = ordered[idx + 1].scene
+                scene.onReindeerExit = { [weak rightScene] withSanta, dropActive, count, yFrac in
+                    NotificationCenter.default.post(name: Notification.Name("SnowTaleReindeerRelay"), object: "handoff -> right display (santa=\(withSanta), drop=\(dropActive), y=\(Int(yFrac*100))%)")
+                    guard let rightScene = rightScene else { return }
+                    rightScene.startReindeer(fromLeft: true,
+                                             inheritedSanta: withSanta,
+                                             inheritedDrop: dropActive,
+                                             inheritedCount: count,
+                                             yFraction: yFrac,
+                                             playSound: false,
+                                             isRelay: true)
+                }
+            } else {
+                // 最右屏：飞出去就结束，不再接力
+                scene.onReindeerExit = nil
+            }
+        }
     }
 
     private func updateAudioOwner() {
@@ -262,6 +377,7 @@ import SpriteKit
     private func applyVisibility(_ overlay: DisplayOverlay) {
         let hidden = stopRequested || renderingSuspended || overlay.hiddenForFullscreen
         overlay.view.isPaused = hidden
+        if hidden { overlay.view.stopDriver() } else { overlay.view.startDisplayLinkIfNeeded() }
         overlay.scene.lastT = 0
         if hidden {
             overlay.window.ignoresMouseEvents = true
@@ -272,20 +388,51 @@ import SpriteKit
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Cfg.load()                     // 先把上次保存的设置读回来，再建场景
+        if CommandLine.arguments.contains("--capturable") { Cfg.capturableOverride = true }
+        if CommandLine.arguments.contains("--diagnostics") {
+            // 仅诊断模式：stdout 行缓冲，重定向到文件也能实时看到接力日志
+            setvbuf(stdout, nil, _IOLBF, 0)
+            // 仅诊断模式：把飞行间隔压到 10 秒，并打出接力时间戳，便于核对跨屏衔接
+            Cfg.reindeerInterval = 10
+            print("CFG saverIdle=\(Cfg.screensaverIdleSeconds) hotCorner=\(Cfg.hotCorner) jingle=\(Cfg.jingle) saveBattery=\(Cfg.saveBattery)")
+            NotificationCenter.default.addObserver(forName: Notification.Name("SnowTaleReindeerRelay"), object: nil, queue: .main) { note in
+                print(String(format: "RELAY %.2f %@", CACurrentMediaTime().truncatingRemainder(dividingBy: 100000), "\(note.object ?? "")"))
+            }
+            // 仅诊断模式：--saver 参数在启动 2.5 秒后强制进屏保，方便验证屏保内部逻辑（不依赖触发角/空闲）
+            if CommandLine.arguments.contains("--saver") {
+                Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.startScreensaver() }
+                }
+            }
+        }
+        lastCfgSig = Cfg.signature   // 诊断改过的值当作基线，不写进偏好
+        HolidayPlayer.shared.isRepeatOne = Cfg.musicRepeatOne   // 恢复上次的单曲循环设置
         reconcileDisplays()
         HolidayPlayer.shared.onStateChange = { [weak self] in
             if self?.settingsShown == true { self?.refreshMusicUI() }
         }
-
-        let rendering = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self = self else { return }
-                let now = CACurrentMediaTime()
-                for overlay in self.overlays.values { overlay.view.render(at: now) }
+        // 屏保退出后把桌面雪层恢复显示（此时屏保已淡出，不会闪）
+        auroraSaver.onStop = { [weak self] in
+            guard let self = self else { return }
+            for overlay in self.overlays.values {
+                overlay.scene.lastT = 0
+                self.applyVisibility(overlay)
             }
         }
-        renderTimer = rendering
-        RunLoop.main.add(rendering, forMode: .common)
+
+        syncFrameTimers()        // 设置自动保存：面板上任何改动都会在 1.5 秒内落盘，重启后照旧
+        let cfgSaver = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                let sig = Cfg.signature
+                if sig != self.lastCfgSig {
+                    self.lastCfgSig = sig
+                    Cfg.save()
+                }
+            }
+        }
+        RunLoop.main.add(cfgSaver, forMode: .common)
         setupStatusItem()
         startFullscreenMonitor()
         if CommandLine.arguments.contains("--diagnostics") {
@@ -293,10 +440,33 @@ import SpriteKit
                 MainActor.assumeIsolated {
                     guard let self = self else { return }
                     for o in self.overlays.values {
-                        print("FRAME id=\(o.geometry.id) count=\(o.scene.frameCount) presented=\(o.view.presentedFrames) time=\(o.scene.t) viewPaused=\(o.view.isPaused) scenePaused=\(o.scene.isPaused) visible=\(o.window.isVisible) occlusion=\(o.window.occlusionState.rawValue) nodes=\(o.scene.world.children.count)")
+                        print("FRAME id=\(o.geometry.id) count=\(o.scene.frameCount) presented=\(o.view.presentedFrames) time=\(o.scene.t) viewPaused=\(o.view.isPaused) scenePaused=\(o.scene.isPaused) visible=\(o.window.isVisible) occlusion=\(o.window.occlusionState.rawValue) nodes=\(o.scene.world.children.count) skip=[throttle:\(o.view.skipThrottle) inflight:\(o.view.skipInFlight) nodraw:\(o.view.skipNoDrawable)] sizeChg=\(o.scene.sizeChanges) blocked=\(o.scene.blockedSizeChanges) targetFPS=\(o.view.preferredFramesPerSecond) scale=\(String(format: "%.2f", o.view.activeRenderScale)) px=\(Int(o.view.activePixelSize.width))x\(Int(o.view.activePixelSize.height)) avgMs=\(String(format: "%.1f", o.view.presentedFrames > 0 ? Double(o.view.renderDurationNs) / Double(o.view.presentedFrames) / 1e6 : 0)) updateMs=\(String(format: "%.1f", o.view.presentedFrames > 0 ? Double(o.view.updateDurationNs) / Double(o.view.presentedFrames) / 1e6 : 0)) ticks=\(o.view.linkTickCount) [\(o.view.linkDebug)]")
+                        let ps = PhaseStats.shared.snapshot()
+                        print(String(format: "PHASE display=%d waitMs=%.1f workMs=%.1f gpuMs=%.1f n=%llu", o.geometry.id, ps.wait, ps.work, ps.gpu, ps.n))
+                        if !self.nodeStatsPrinted {
+                            self.nodeStatsPrinted = true
+                            var shapes = 0, sprites = 0, others = 0, total = 0
+                            var stack: [SKNode] = [o.scene.world]
+                            while let n = stack.popLast() {
+                                for c in n.children { stack.append(c) }
+                                if n is SKShapeNode { shapes += 1 }
+                                else if n is SKSpriteNode { sprites += 1 }
+                                else { others += 1 }
+                                total += 1
+                            }
+                            print("NODESTATS total=\(total) shapes=\(shapes) sprites=\(sprites) others=\(others)")
+                        }
                         let snow = o.scene.piles.sorted { $0.key < $1.key }.map { "\($0.key):y=\(Int($0.value.topY)),snow=\(Int($0.value.total))" }.joined(separator: ";")
                         print("WINDOW_SNOW display=\(o.geometry.id) fullscreen=\(o.scene.hasFullscreenApp) piles=[\(snow)]")
+                        let bd = o.scene.buddies.map { b in
+                            "\(b.kind.rawValue)@\(Int(b.x))\(b.crossingOut < 0 ? "←" : (b.crossingOut > 0 ? "→" : (b.dir > 0 ? ">" : "<")))\(b.isVisitor ? "V" : "L")"
+                        }.joined(separator: " ")
+                        let plow = o.scene.cleanupActive
+                            ? "on(sweepers=\(o.scene.sweepers.count))"
+                            : "off"
+                        print("BUDDIES display=\(o.geometry.id) plow=\(plow) [\(bd)]")
                     }
+                    print("SAVER active=\(self.auroraSaver.isActive) frames=[\(self.auroraSaver.fpsReport)] snow=[\(self.auroraSaver.snowReport)]")
                 }
             }
         }
@@ -313,24 +483,39 @@ import SpriteKit
         ws.addObserver(self, selector: #selector(spaceChanged),
                        name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         idleTimer = Timer.scheduledTimer(timeInterval: 5.0, target: self, selector: #selector(checkIdleScreensaver), userInfo: nil, repeats: true)
+        let corner = Timer(timeInterval: 0.12, target: self, selector: #selector(watchHotCorner), userInfo: nil, repeats: true)
+        RunLoop.main.add(corner, forMode: .common)
+        hotCornerTimer = corner
     }
 
     @objc func checkIdleScreensaver() {
         guard Cfg.screensaverIdleSeconds > 0, !auroraSaver.isActive else { return }
         let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
         if idle >= Double(Cfg.screensaverIdleSeconds) {
-            closeSettings()
-            auroraSaver.start()
+            startScreensaver()
         }
     }
 
+    /// 统一入口：先把桌面雪层隐藏（两屏全屏雪场景 + 屏保同时渲染会互相抢帧），再进屏保
+    private func startScreensaver() {
+        closeSettings()
+        for overlay in overlays.values {
+            overlay.window.orderOut(nil)
+            overlay.view.stopDriver()   // 屏保期间彻底停掉 vsync 回调，别白烧 CPU
+        }
+        auroraSaver.start()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        Cfg.save()
         renderTimer?.invalidate()
+        for overlay in overlays.values { overlay.view.stopDriver() }
         auroraSaver.stop()
         fullscreenTimer?.invalidate()
         idleTimer?.invalidate()
         statsTimer?.invalidate()
         speedPreviewTimer?.invalidate()
+        hotCornerTimer?.invalidate()
         closeSettings()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -824,6 +1009,13 @@ import SpriteKit
                                  radius: 12, height: 24)
         shufBtn.onTap = { [weak self] in self?.toggleShuffle() }
         shufflePill = shufBtn
+        // 单曲循环：点亮后同一首反复播，不再自动轮到下一首
+        let repBtn = PillButton(title: "🔂", size: 10.5, weight: .medium,
+                                activeBg: PanelTheme.accentMint.withAlphaComponent(0.35),
+                                radius: 12, height: 24)
+        repBtn.onTap = { [weak self] in self?.toggleRepeatOne() }
+        repBtn.isSelectedState = HolidayPlayer.shared.isRepeatOne
+        repeatPill = repBtn
         let cSpL = NSView()
         cSpL.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let cSpR = NSView()
@@ -833,6 +1025,7 @@ import SpriteKit
         controlsRow.addArrangedSubview(playBtn)
         controlsRow.addArrangedSubview(nextBtn)
         controlsRow.addArrangedSubview(shufBtn)
+        controlsRow.addArrangedSubview(repBtn)
         controlsRow.addArrangedSubview(cSpR)
         musicStack.addArrangedSubview(controlsRow)
         controlsRow.widthAnchor.constraint(equalTo: musicStack.widthAnchor, constant: -20).isActive = true
@@ -1333,6 +1526,30 @@ import SpriteKit
         garlandStack.addArrangedSubview(ddDockRow)
         ddDockRow.widthAnchor.constraint(equalTo: garlandStack.widthAnchor, constant: -20).isActive = true
 
+        // 允许雪花出现在系统截屏/录屏里（默认关闭，会议共享屏幕、录屏时不挡内容）
+        let capRow = NSStackView()
+        capRow.orientation = .horizontal
+        capRow.alignment = .centerY
+        capRow.spacing = 6
+        let capT1 = makeLabel("📷 允许截屏 / 录屏", size: 10.5, weight: .semibold)
+        let capT2 = makeLabel("打开后雪花才会出现在截图里", size: 8.5, color: PanelTheme.subText)
+        let capCol = NSStackView(views: [capT1, capT2])
+        capCol.orientation = .vertical
+        capCol.alignment = .leading
+        capCol.spacing = 0.5
+        let capSw = ToggleSwitchView()
+        capSw.onTint = PanelTheme.accentCyan
+        capSw.isOn = Cfg.effectiveCapturable
+        capSw.onTap = { [weak self] in self?.toggleCapturable() }
+        captureSwitch = capSw
+        let capSp = NSView()
+        capSp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        capRow.addArrangedSubview(capCol)
+        capRow.addArrangedSubview(capSp)
+        capRow.addArrangedSubview(capSw)
+        garlandStack.addArrangedSubview(capRow)
+        capRow.widthAnchor.constraint(equalTo: garlandStack.widthAnchor, constant: -20).isActive = true
+
         rightCol.addArrangedSubview(garlandCard)
         garlandCard.widthAnchor.constraint(equalTo: rightCol.widthAnchor).isActive = true
 
@@ -1368,6 +1585,14 @@ import SpriteKit
         idleBtn.onTap = { [weak self] in self?.cycleScreensaverIdle() }
         saverIdlePill = idleBtn
 
+        // 触发角：鼠标停在屏幕角落一会儿就进圣诞屏保（系统设置里的"触发角"只能启系统屏保，
+        // 所以这里自己做一份等效的，角落可选）
+        let cornerBtn = PillButton(title: "🎯 触发角 关", size: 9.5, weight: .medium,
+                                   activeBg: PanelTheme.accentCyan.withAlphaComponent(0.32),
+                                   showDot: true, radius: 12, height: 23)
+        cornerBtn.onTap = { [weak self] in self?.cycleHotCorner() }
+        hotCornerPill = cornerBtn
+
         let axBtn = PillButton(title: "🎯 精确贴合 Dock（去授权）", size: 10, weight: .semibold,
                                textColor: NSColor(calibratedWhite: 0.08, alpha: 1.0),
                                bg: PanelTheme.accentGold.withAlphaComponent(0.95),
@@ -1375,13 +1600,21 @@ import SpriteKit
                                showDot: true, radius: 12, height: 23)
         axBtn.onTap = { [weak self] in
             guard let self = self else { return }
-            if DockTracker.shared.refreshTrust() {
+            if Cfg.preciseDock {
+                // 已开启 → 点一下关闭，改用估算的 Dock 区域
+                Cfg.preciseDock = false
                 for scene in self.scenes { scene.dockAcc = 1.0 }
                 self.refreshSettingsView()
-            } else {
+                return
+            }
+            Cfg.preciseDock = true
+            if !DockTracker.shared.refreshTrust() {
                 DockTracker.shared.requestTrustAndOpenSettings()
                 self.closeSettings()
+                return
             }
+            for scene in self.scenes { scene.dockAcc = 1.0 }
+            self.refreshSettingsView()
         }
         axPill = axBtn
 
@@ -1394,6 +1627,7 @@ import SpriteKit
         footer.addArrangedSubview(logBtn)
         footer.addArrangedSubview(saverBtn)
         footer.addArrangedSubview(idleBtn)
+        footer.addArrangedSubview(cornerBtn)
         footer.addArrangedSubview(fSp)
         footer.addArrangedSubview(tipTf)
         footer.addArrangedSubview(axBtn)
@@ -1481,12 +1715,17 @@ import SpriteKit
         refreshBuddyUI()
         dockDropSwitch?.isOn = Cfg.dockHoverDropSnow
         fullscreenSwitch?.isOn = Cfg.showOverFullscreen
+        captureSwitch?.isOn = Cfg.effectiveCapturable
 
         let trusted = DockTracker.shared.refreshTrust()
         let needDockAX = (Cfg.snowOnDock || Cfg.christmasTreesEnabled || Cfg.dockBuddyEnabled)
         axPill?.isHidden = !needDockAX
         tipLabel?.isHidden = needDockAX
-        if trusted || DockTracker.shared.hasGeometry {
+        if !Cfg.preciseDock {
+            axPill?.setTitle("🎯 精确贴合 Dock 已关闭")
+            axPill?.setTextColor(PanelTheme.subText)
+            axPill?.isSelectedState = false
+        } else if trusted || DockTracker.shared.hasGeometry {
             axPill?.setTitle("✅ 精确贴合 Dock 已开启")
             axPill?.setTextColor(PanelTheme.titleText)
             axPill?.isSelectedState = true
@@ -1500,6 +1739,8 @@ import SpriteKit
         loginPill?.isSelectedState = loginEnabled()
         saverIdlePill?.setTitle(idleLabel(Cfg.screensaverIdleSeconds))
         saverIdlePill?.isSelectedState = Cfg.screensaverIdleSeconds > 0
+        hotCornerPill?.setTitle(cornerLabel(Cfg.hotCorner))
+        hotCornerPill?.isSelectedState = Cfg.hotCorner > 0
         refreshMusicUI()
         refreshStatsLabels()
     }
@@ -1536,6 +1777,7 @@ import SpriteKit
         playPausePill?.setTitle(p.isPlaying ? "⏸" : "▶")
         playPausePill?.isSelectedState = p.isPlaying
         shufflePill?.isSelectedState = p.isShuffle
+        repeatPill?.isSelectedState = p.isRepeatOne
         volumeSlider?.doubleValue = Double(p.volume)
         let start = max(0, min(p.currentIndex - 2, max(0, p.tracks.count - 5)))
         if trackRowViews.count != min(5, p.tracks.count) {
@@ -1657,8 +1899,7 @@ import SpriteKit
     }
 
     func startAuroraScreensaverNow() {
-        closeSettings()
-        auroraSaver.start()
+        startScreensaver()
     }
 
     private func idleLabel(_ sec: Int) -> String {
@@ -1672,6 +1913,60 @@ import SpriteKit
         Cfg.screensaverIdleSeconds = options[(idx + 1) % options.count]
         saverIdlePill?.setTitle(idleLabel(Cfg.screensaverIdleSeconds))
         saverIdlePill?.isSelectedState = Cfg.screensaverIdleSeconds > 0
+    }
+
+    // MARK: - 触发角（鼠标停住即进圣诞屏保）
+
+    private func cornerLabel(_ v: Int) -> String {
+        switch v {
+        case 1: return "🎯 左上角"
+        case 2: return "🎯 右上角"
+        case 3: return "🎯 左下角"
+        case 4: return "🎯 右下角"
+        default: return "🎯 触发角 关"
+        }
+    }
+
+    func cycleHotCorner() {
+        Cfg.hotCorner = (Cfg.hotCorner + 1) % 5
+        cornerDwellSince = 0
+        hotCornerPill?.setTitle(cornerLabel(Cfg.hotCorner))
+        hotCornerPill?.isSelectedState = Cfg.hotCorner > 0
+    }
+
+    /// 每 0.12 秒查一次鼠标是否停在配置的角落；停满 0.45 秒就进屏保
+    @objc func watchHotCorner() {
+        guard Cfg.hotCorner > 0, !auroraSaver.isActive else {
+            cornerDwellSince = 0
+            return
+        }
+        let p = NSEvent.mouseLocation
+        let pad: CGFloat = 6
+        var inside = false
+        for s in NSScreen.screens {
+            let f = s.frame
+            let corners: [CGRect] = [
+                CGRect(x: f.minX, y: f.minY, width: pad, height: pad),               // 0 左下
+                CGRect(x: f.maxX - pad, y: f.minY, width: pad, height: pad),         // 1 右下
+                CGRect(x: f.minX, y: f.maxY - pad, width: pad, height: pad),         // 2 左上
+                CGRect(x: f.maxX - pad, y: f.maxY - pad, width: pad, height: pad),   // 3 右上
+            ]
+            let idx: Int
+            switch Cfg.hotCorner {
+            case 1: idx = 2   // 左上
+            case 2: idx = 3   // 右上
+            case 3: idx = 0   // 左下
+            default: idx = 1  // 右下
+            }
+            if corners[idx].contains(p) { inside = true; break }
+        }
+        guard inside else { cornerDwellSince = 0; return }
+        let now = CACurrentMediaTime()
+        if cornerDwellSince == 0 { cornerDwellSince = now; return }
+        if now - cornerDwellSince >= 0.45 {
+            cornerDwellSince = 0
+            startAuroraScreensaverNow()
+        }
     }
 
     func selectPlowStyle(_ idx: Int) {
@@ -1760,6 +2055,13 @@ import SpriteKit
     func toggleShuffle() {
         HolidayPlayer.shared.isShuffle.toggle()
         shufflePill?.isSelectedState = HolidayPlayer.shared.isShuffle
+    }
+
+    /// 单曲循环开关（同时写回偏好，重启后保持）
+    func toggleRepeatOne() {
+        HolidayPlayer.shared.isRepeatOne.toggle()
+        Cfg.musicRepeatOne = HolidayPlayer.shared.isRepeatOne
+        repeatPill?.isSelectedState = HolidayPlayer.shared.isRepeatOne
     }
 
     func importLocalMusic() {
@@ -1851,10 +2153,21 @@ import SpriteKit
         for overlay in overlays.values { handleFullscreenState(overlay.scene.hasFullscreenApp, overlay: overlay) }
     }
 
+    func toggleCapturable() {
+        // 用户手动切换后不再受 --capturable 启动参数强制；按当前实际状态取反，第一次点就能关掉
+        let next = !Cfg.effectiveCapturable
+        Cfg.capturableOverride = nil
+        Cfg.capturable = next
+        captureSwitch?.isOn = next
+        let type: NSWindow.SharingType = next ? .readOnly : .none
+        for overlay in overlays.values { overlay.window.sharingType = type }
+    }
+
     func toggleSaveBattery() {
         Cfg.saveBattery.toggle()
         batteryPill?.isSelectedState = Cfg.saveBattery
         for overlay in overlays.values { overlay.view.preferredFramesPerSecond = targetFrameRate(for: overlay.geometry.id) }
+        syncFrameTimers()
     }
 
     @objc func quitApp() {
@@ -1895,19 +2208,19 @@ import SpriteKit
     }
 
     @objc func sweepNow() {
-        guard !stopRequested, let target = actionScene, !target.isPaused, !target.cleanupActive else { return }
-        target.startCleanup(force: true)
-        refreshStatsLabels()
+        guard !stopRequested else { return }
+        // 多屏时从最右屏发车，让它一路铲过交界处到最左屏；单屏时等价于在本屏清扫
+        if startPlowChain(force: true) { refreshStatsLabels() }
     }
 
     @objc func flyNow() {
         guard !stopRequested, let target = actionScene, !target.isPaused else { return }
-        target.startReindeer(userInitiated: true)
+        target.startReindeer(userInitiated: true, fromLeft: true)
     }
 
     @objc func summonSantaNow() {
         guard !stopRequested, let target = actionScene, !target.isPaused else { return }
-        target.startReindeer(forceWithSanta: true, userInitiated: true)
+        target.startReindeer(forceWithSanta: true, userInitiated: true, fromLeft: true)
     }
 
     @objc func toggleJingle() {
